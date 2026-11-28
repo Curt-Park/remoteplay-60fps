@@ -37,7 +37,7 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
 
 @implementation Smoother {
     dispatch_queue_t _queue;
-    BOOL _debug, _debugDiff, _prepared, _wantFull, _wantFlow;
+    BOOL _debug, _debugDiff, _prepared, _wantFull, _wantFlow, _wantRough;
     int _failed;
 
     VTFrameProcessor *_processor;
@@ -114,6 +114,7 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
     _debugDiff = getenv("SMOOTH_DIFF") != NULL;
     _wantFull = getenv("SMOOTH_INTERP_720") == NULL;
     _wantFlow = getenv("SMOOTH_FLOW") != NULL;
+    _wantRough = _wantFlow && atoi(getenv("SMOOTH_FLOW")) == 2;
     _upscale = !getenv("SMOOTH_UPSCALE") || atoi(getenv("SMOOTH_UPSCALE")) != 0;
     _sharpen = getenv("SMOOTH_SHARPEN") ? fminf(fmaxf(atof(getenv("SMOOTH_SHARPEN")), 0), 1) : 0.7f;
     if (getenv("SMOOTH_DUMP")) {
@@ -1045,7 +1046,8 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             double begin = HostNow();
             CVPixelBufferRef middle = NULL;
             if (_flow && _previousNative) {
-                middleOut = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received smallPrevious:_previousFrame smallCurrent:input rough:&middle];
+                middleOut = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received smallPrevious:(_wantRough ? _previousFrame : NULL)
+                                       smallCurrent:(_wantRough ? input : NULL) rough:&middle];
                 if (middleOut) { CVPixelBufferRelease(middle); middle = NULL; }
             } else {
                 middle = [self interpolateFrom:_previousFrame at:_previousTime to:input at:received];
