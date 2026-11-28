@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
+#import <simd/simd.h>
 #import "smooth.h"
 
 static const NSInteger kProcessWidth = 1280, kProcessHeight = 720;
@@ -38,26 +39,43 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "}\n"
     "constexpr sampler smooth(address::clamp_to_edge, filter::linear);\n"
     "constexpr sampler exact(address::clamp_to_edge, filter::nearest);\n"
-    // --- Output: colour conversion and sharpening.
+    // --- Output: colour conversion, sharpening and grain. `values` is (range or strength, grain, seed, grain cells a pixel).
+    "static float hash(float2 p, float seed) {\n"
+    "    float3 q = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973) + seed);\n"
+    "    q += dot(q, q.yzx + 33.33);\n"
+    "    return fract((q.x + q.y) * q.z);\n"
+    "}\n"
+    // Fine noise that changes every frame reads as texture: it hides the smoothness of the compressed stream and the
+    // difference in detail between real and generated frames. One cell a source pixel, strongest in the midtones.
+    "static float3 grain(float3 color, float2 position, float4 values) {\n"
+    "    if (values.y <= 0.0) return color;\n"
+    "    float2 p = position * values.w, cell = floor(p), part = p - cell;\n"
+    "    part = part * part * (3.0 - 2.0 * part);\n"
+    "    float noise = mix(mix(hash(cell, values.z), hash(cell + float2(1, 0), values.z), part.x),\n"
+    "                      mix(hash(cell + float2(0, 1), values.z), hash(cell + float2(1, 1), values.z), part.x), part.y) - 0.5;\n"
+    "    float level = dot(color, float3(0.2126, 0.7152, 0.0722));\n"
+    "    return saturate(color + noise * values.y * (0.3 + 2.8 * level * (1.0 - level)));\n"
+    "}\n"
     "fragment float4 ycbcr(Out in [[stage_in]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]],\n"
-    "                      constant float &fullRange [[buffer(0)]]) {\n"
+    "                      constant float4 &values [[buffer(0)]]) {\n"
     "    float y = luma.sample(smooth, in.uv).r;\n"
     "    float2 c = chroma.sample(smooth, in.uv).rg - 0.5;\n"
-    "    if (fullRange < 0.5) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n"
-    "    return float4(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x, 1.0);\n"
+    "    if (values.x < 0.5) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n"
+    "    return float4(grain(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x), in.position.xy, values), 1.0);\n"
     "}\n"
     // Contrast-adaptive sharpening (after AMD CAS): flat and already-contrasty pixels get less, so edges do not ring.
-    "fragment float4 sharpen(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float &strength [[buffer(0)]]) {\n"
+    "fragment float4 sharpen(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float4 &values [[buffer(0)]]) {\n"
     "    uint2 p = uint2(in.position.xy), last = uint2(image.get_width() - 1, image.get_height() - 1);\n"
     "    float3 center = image.read(p).rgb;\n"
-    "    if (strength <= 0.0) return float4(center, 1.0);\n"
+    "    float strength = values.x;\n"
+    "    if (strength <= 0.0) return float4(grain(center, in.position.xy, values), 1.0);\n"
     "    float3 up = image.read(uint2(p.x, p.y > 0 ? p.y - 1 : 0)).rgb, down = image.read(uint2(p.x, min(p.y + 1, last.y))).rgb;\n"
     "    float3 left = image.read(uint2(p.x > 0 ? p.x - 1 : 0, p.y)).rgb, right = image.read(uint2(min(p.x + 1, last.x), p.y)).rgb;\n"
     "    float3 low = min(center, min(min(up, down), min(left, right)));\n"
     "    float3 high = max(center, max(max(up, down), max(left, right)));\n"
     "    float3 amount = sqrt(saturate(min(low, 1.0 - high) / max(high, 1e-4)));\n"
     "    float3 weight = amount * (-1.0 / mix(8.0, 5.0, strength));\n"
-    "    return float4(saturate(((up + down + left + right) * weight + center) / (1.0 + 4.0 * weight)), 1.0);\n"
+    "    return float4(grain(saturate(((up + down + left + right) * weight + center) / (1.0 + 4.0 * weight)), in.position.xy, values), 1.0);\n"
     "}\n"
     // --- Middle frames from optical flow.
     // A quarter-size copy: four bilinear taps average each 4x4 block.
@@ -246,7 +264,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     id<MTLFXSpatialScaler> _upscaler;
     id<MTLTexture> _converted, _upscaled;
     BOOL _upscale;
-    float _sharpen;
+    float _sharpen, _grain, _grainSeed;
     size_t _viewPixelWidth, _viewPixelHeight;
     double _presentSum;
     int _presentCount;
@@ -295,6 +313,8 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     _debugDiff = getenv("SMOOTH_DIFF") != NULL;
     _upscale = !getenv("SMOOTH_UPSCALE") || atoi(getenv("SMOOTH_UPSCALE")) != 0;
     _sharpen = getenv("SMOOTH_SHARPEN") ? fminf(fmaxf(atof(getenv("SMOOTH_SHARPEN")), 0), 1) : 0.7f;
+    // At 1 the grain spans 25 of 255 levels peak to peak in the midtones.
+    _grain = getenv("SMOOTH_GRAIN") ? fminf(fmaxf(atof(getenv("SMOOTH_GRAIN")), 0), 1) * 0.1f : 0;
     if (getenv("SMOOTH_DUMP")) {
         _dumpDirectory = @(getenv("SMOOTH_DUMP"));
         _dumpQueue = dispatch_queue_create("smooth.dump", DISPATCH_QUEUE_SERIAL);
@@ -934,6 +954,11 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
 
 - (void)draw:(id<MTLRenderPipelineState>)pipeline into:(id<MTLTexture>)target from:(NSArray<id<MTLTexture>> *)sources
        value:(float)value commands:(id<MTLCommandBuffer>)commands {
+    [self draw:pipeline into:target from:sources values:simd_make_float4(value, 0, 0, 0) commands:commands];
+}
+
+- (void)draw:(id<MTLRenderPipelineState>)pipeline into:(id<MTLTexture>)target from:(NSArray<id<MTLTexture>> *)sources
+      values:(simd_float4)values commands:(id<MTLCommandBuffer>)commands {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -941,7 +966,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     [encoder setRenderPipelineState:pipeline];
     for (NSUInteger index = 0; index < sources.count; index++) [encoder setFragmentTexture:sources[index] atIndex:index];
-    [encoder setFragmentBytes:&value length:sizeof(value) atIndex:0];
+    [encoder setFragmentBytes:&values length:sizeof(values) atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
 }
@@ -986,6 +1011,9 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         id<MTLCommandBuffer> commands = [_commands commandBuffer];
         float fullRange = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 1 : 0;
         NSArray *planes = @[CVMetalTextureGetTexture(luma), CVMetalTextureGetTexture(chroma)];
+        // Grain goes on last, at the size of a source pixel, with a new pattern every frame.
+        _grainSeed = fmodf(_grainSeed + 0.6180340f, 64.0f);
+        simd_float4 last = simd_make_float4(0, _grain, _grainSeed, (float)width / (float)output.width);
         if (upscale) {
             [self draw:_presentPipeline into:_converted from:planes value:fullRange commands:commands];
             _upscaler.colorTexture = _converted;
@@ -993,9 +1021,11 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             _upscaler.inputContentWidth = width;
             _upscaler.inputContentHeight = height;
             [_upscaler encodeToCommandBuffer:commands];
-            [self draw:_sharpenPipeline into:drawable.texture from:@[_upscaled] value:_sharpen commands:commands];
+            last.x = _sharpen;
+            [self draw:_sharpenPipeline into:drawable.texture from:@[_upscaled] values:last commands:commands];
         } else {
-            [self draw:_presentPipeline into:drawable.texture from:planes value:fullRange commands:commands];
+            last.x = fullRange;
+            [self draw:_presentPipeline into:drawable.texture from:planes values:last commands:commands];
         }
         [commands presentDrawable:drawable];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
