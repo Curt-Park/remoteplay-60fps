@@ -52,8 +52,8 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
     CVPixelBufferPoolRef _flowInputPool, _flowFieldPool, _warpPool;
     CVPixelBufferRef _previousFlowInput, _currentFlowInput;
     id<MTLRenderPipelineState> _shrinkPipeline, _choosePipeline, _settlePipeline, _warpLumaPipeline, _warpChromaPipeline;
-    id<MTLRenderPipelineState> _finishLumaPipeline, _finishChromaPipeline;
-    id<MTLTexture> _quarterFirst, _quarterSecond, _chosen, _settled, _crispLuma, _crispChroma, _quarterCrisp;
+    id<MTLRenderPipelineState> _finishLumaPipeline, _finishChromaPipeline, _differPipeline;
+    id<MTLTexture> _quarterFirst, _quarterSecond, _chosen, _settled, _crispLuma, _crispChroma, _quarterCrisp, _quarterRough, _apart;
     CVPixelBufferPoolRef _smallPool;
 
     id<MTLDevice> _device;
@@ -260,17 +260,35 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
         "    return float4(best, cost, 1.0);\n"
         "}\n"
         // Beside a fast-moving outline only one real frame shows what is there, no motion matches, and the pixels brought
-        // in came out as hard fragments. Where the chosen motions cost more than 6 luma levels a tap the picture fades
-        // into a blurred copy of itself (fully at 16), which reads as motion blur.
-        "fragment float4 finish(Out in [[stage_in]], texture2d<float> crisp [[texture(0)]], texture2d<float> soft [[texture(1)]],\n"
-        "                       texture2d<float> chosen [[texture(2)]], constant float &spacing [[buffer(0)]]) {\n"
+        // in came out as hard fragments. The interpolation network is soft everywhere but coherent there, so the two are
+        // compared at coarse scale (3x3 quarter-size points) and the network's picture is used where they differ.
+        "static float4 native(float4 value, float range) {\n"
+        "    if (range > 1.5) return (value - 0.5) * (255.0 / 224.0) + 0.5;\n"
+        "    if (range > 0.5) return (value - 16.0 / 255.0) * (255.0 / 219.0);\n"
+        "    return value;\n"
+        "}\n"
+        "fragment float4 differ(Out in [[stage_in]], texture2d<float> crisp [[texture(0)]], texture2d<float> rough [[texture(1)]],\n"
+        "                       constant float &range [[buffer(0)]]) {\n"
+        "    float2 texel = 1.0 / float2(crisp.get_width(), crisp.get_height());\n"
+        "    float ours = 0.0, theirs = 0.0;\n"
+        "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
+        "        ours += crisp.sample(smooth, in.uv + float2(x, y) * texel).r;\n"
+        "        theirs += native(rough.sample(smooth, in.uv + float2(x, y) * texel), range).r;\n"
+        "    }\n"
+        "    return float4(abs(ours - theirs) / 9.0);\n"
+        "}\n"
+        // The network's picture takes over between 8 and 20 luma levels of coarse difference, or where the chosen motion
+        // cost between 6 and 16 levels a tap.
+        "fragment float4 finish(Out in [[stage_in]], texture2d<float> crisp [[texture(0)]], texture2d<float> rough [[texture(1)]],\n"
+        "                       texture2d<float> chosen [[texture(2)]], texture2d<float> apart [[texture(3)]],\n"
+        "                       constant float &range [[buffer(0)]]) {\n"
         "    float4 sharp = crisp.sample(smooth, in.uv);\n"
-        "    float doubt = saturate((chosen.sample(smooth, in.uv).b * 255.0 / 9.0 - 6.0) / 10.0);\n"
+        "    float2 texel = 1.0 / float2(apart.get_width(), apart.get_height());\n"
+        "    float difference = 0.0;\n"
+        "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) difference += apart.sample(smooth, in.uv + float2(x, y) * texel).r / 9.0;\n"
+        "    float doubt = max(saturate((chosen.sample(smooth, in.uv).b * 255.0 / 9.0 - 6.0) / 10.0), saturate((difference * 255.0 - 8.0) / 12.0));\n"
         "    if (doubt <= 0.0) return sharp;\n"
-        "    float2 texel = spacing / float2(soft.get_width(), soft.get_height());\n"
-        "    float4 blurred = float4(0.0);\n"
-        "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) blurred += soft.sample(smooth, in.uv + float2(x, y) * texel) / 9.0;\n"
-        "    return mix(sharp, blurred, doubt);\n"
+        "    return mix(sharp, native(rough.sample(smooth, in.uv), range), doubt);\n"
         "}\n"
         "fragment float4 warp(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
         "                     texture2d<float> chosen [[texture(2)]], texture2d<float> forward [[texture(3)]],\n"
@@ -318,7 +336,7 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     descriptor.vertexFunction = [library newFunctionWithName:@"fullscreen"];
     NSArray *stages = @[@[@"shrink", @(MTLPixelFormatR8Unorm)], @[@"choose", @(MTLPixelFormatRGBA16Float)], @[@"settle", @(MTLPixelFormatRGBA16Float)],
                         @[@"warp", @(MTLPixelFormatR8Unorm)], @[@"warp", @(MTLPixelFormatRG8Unorm)],
-                        @[@"finish", @(MTLPixelFormatR8Unorm)], @[@"finish", @(MTLPixelFormatRG8Unorm)]];
+                        @[@"finish", @(MTLPixelFormatR8Unorm)], @[@"finish", @(MTLPixelFormatRG8Unorm)], @[@"differ", @(MTLPixelFormatR8Unorm)]];
     NSMutableArray<id<MTLRenderPipelineState>> *pipelines = [NSMutableArray array];
     for (NSArray *stage in stages) {
         descriptor.fragmentFunction = [library newFunctionWithName:stage[0]];
@@ -338,6 +356,7 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     _warpChromaPipeline = pipelines[4];
     _finishLumaPipeline = pipelines[5];
     _finishChromaPipeline = pipelines[6];
+    _differPipeline = pipelines[7];
     NSDictionary *field = config.destinationPixelBufferAttributes;
     _flowInputFormat = config.frameSupportedPixelFormats.firstObject.unsignedIntValue;
     _flowInputPool = NewPlainPool(_flowInputFormat, kFlowWidth, kFlowHeight);
@@ -364,10 +383,22 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     return CVMetalTextureGetTexture((__bridge CVMetalTextureRef)keep.lastObject);
 }
 
-- (CVPixelBufferRef)flowMiddleFrom:(CVPixelBufferRef)previous at:(double)previousTime to:(CVPixelBufferRef)current at:(double)currentTime {
+// `rough` receives the interpolation network's frame for the same pair, made meanwhile on another thread from the small
+// copies; the caller owns it and shows it if this returns NULL.
+- (CVPixelBufferRef)flowMiddleFrom:(CVPixelBufferRef)previous at:(double)previousTime to:(CVPixelBufferRef)current at:(double)currentTime
+                     smallPrevious:(CVPixelBufferRef)smallPrevious smallCurrent:(CVPixelBufferRef)smallCurrent rough:(CVPixelBufferRef *)roughOut {
     OSType format = CVPixelBufferGetPixelFormatType(current);
     size_t width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current);
-    if (CVPixelBufferGetPixelFormatType(previous) != format || CVPixelBufferGetWidth(previous) != width || CVPixelBufferGetHeight(previous) != height) return NULL;
+    __block CVPixelBufferRef rough = NULL;
+    dispatch_group_t network = dispatch_group_create();
+    if (smallPrevious && smallCurrent) dispatch_group_async(network, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        rough = [self interpolateFrom:smallPrevious at:previousTime to:smallCurrent at:currentTime];
+    });
+    if (CVPixelBufferGetPixelFormatType(previous) != format || CVPixelBufferGetWidth(previous) != width || CVPixelBufferGetHeight(previous) != height) {
+        dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
+        if (roughOut) *roughOut = rough; else CVPixelBufferRelease(rough);
+        return NULL;
+    }
     if (!_previousFlowInput) _previousFlowInput = [self flowInput:previous];
     CVPixelBufferRelease(_currentFlowInput);
     _currentFlowInput = [self flowInput:current];
@@ -391,7 +422,9 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
             [[VTOpticalFlowParameters alloc] initWithSourceFrame:source nextFrame:next submissionMode:VTOpticalFlowParametersSubmissionModeRandom
                                           destinationOpticalFlow:field] : nil;
         NSError *error = nil;
-        if (parameters && [_flow processWithParameters:parameters error:&error]) {
+        BOOL flowed = parameters && [_flow processWithParameters:parameters error:&error];
+        dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
+        if (flowed) {
             NSMutableArray *keep = [NSMutableArray array];
             id<MTLTexture> forwardTexture = [self texture:forward plane:0 format:MTLPixelFormatRG16Float keep:keep];
             id<MTLTexture> backwardTexture = [self texture:backward plane:0 format:MTLPixelFormatRG16Float keep:keep];
@@ -403,6 +436,8 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
                 _quarterFirst = [_device newTextureWithDescriptor:small];
                 _quarterSecond = [_device newTextureWithDescriptor:small];
                 _quarterCrisp = [_device newTextureWithDescriptor:small];
+                _quarterRough = [_device newTextureWithDescriptor:small];
+                _apart = [_device newTextureWithDescriptor:small];
                 small.pixelFormat = MTLPixelFormatRGBA16Float;
                 _chosen = [_device newTextureWithDescriptor:small];
                 _settled = [_device newTextureWithDescriptor:small];
@@ -416,7 +451,7 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
                 _crispChroma = [_device newTextureWithDescriptor:small];
             }
             id<MTLTexture> firstLuma = nil, secondLuma = nil;
-            BOOL drawn = forwardTexture && backwardTexture && _quarterFirst && _quarterSecond && _quarterCrisp && _chosen && _settled && _crispLuma && _crispChroma;
+            BOOL drawn = forwardTexture && backwardTexture && _quarterFirst && _quarterSecond && _quarterCrisp && _quarterRough && _apart && _chosen && _settled && _crispLuma && _crispChroma;
             for (size_t plane = 0; plane < 2 && drawn; plane++) {
                 MTLPixelFormat planeFormat = plane ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
                 id<MTLTexture> first = [self texture:previous plane:plane format:planeFormat keep:keep];
@@ -436,9 +471,16 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
                     [self draw:(plane ? _warpChromaPipeline : _warpLumaPipeline) into:crisp
                           from:@[first, second, _settled, forwardTexture, backwardTexture, firstLuma, secondLuma]
                          value:(float)width / (float)forwardTexture.width commands:commands];
-                    if (plane == 0) [self draw:_shrinkPipeline into:_quarterCrisp from:@[crisp] value:0 commands:commands];
-                    [self draw:(plane ? _finishChromaPipeline : _finishLumaPipeline) into:target from:@[crisp, plane ? crisp : _quarterCrisp, _settled]
-                         value:(plane ? 3.0f : 1.5f) commands:commands];
+                    // The network's frame is video range; a full-range stream needs it stretched before the two are mixed.
+                    float range = (rough && format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? (plane ? 2 : 1) : 0;
+                    id<MTLTexture> roughPlane = rough ? [self texture:rough plane:plane format:planeFormat keep:keep] : nil;
+                    if (plane == 0) {
+                        [self draw:_shrinkPipeline into:_quarterCrisp from:@[crisp] value:0 commands:commands];
+                        if (roughPlane) [self draw:_shrinkPipeline into:_quarterRough from:@[roughPlane] value:0 commands:commands];
+                        [self draw:_differPipeline into:_apart from:@[_quarterCrisp, roughPlane ? _quarterRough : _quarterCrisp] value:range commands:commands];
+                    }
+                    [self draw:(plane ? _finishChromaPipeline : _finishLumaPipeline) into:target from:@[crisp, roughPlane ?: crisp, _settled, _apart]
+                         value:range commands:commands];
                 }
             }
             if (drawn) {
@@ -451,6 +493,8 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
             fprintf(stderr, "smooth: optical flow failed: %s\n", error ? error.description.UTF8String : "frames rejected");
         }
     }
+    dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
+    if (roughOut) *roughOut = rough; else CVPixelBufferRelease(rough);
     CVPixelBufferRelease(forward);
     CVPixelBufferRelease(backward);
     if (!done) { CVPixelBufferRelease(destination); destination = NULL; }
@@ -517,7 +561,7 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
         double fastest = 0;
         for (int round = 0; round < 3 && blankA && blankB; round++) {
             double begin = HostNow();
-            CVPixelBufferRelease([self flowMiddleFrom:blankA at:0 to:blankB at:1.0 / 30]);
+            CVPixelBufferRelease([self flowMiddleFrom:blankA at:0 to:blankB at:1.0 / 30 smallPrevious:blankA smallCurrent:blankB rough:NULL]);
             if (round > 0 && (fastest == 0 || HostNow() - begin < fastest)) fastest = HostNow() - begin;
             CVPixelBufferRelease(_previousFlowInput);
             _previousFlowInput = NULL;
@@ -999,8 +1043,13 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         CVPixelBufferRef middleOut = NULL;
         if (_previousFrame && gap > 1.5 * step && gap < 0.100 && !_sceneCut) {
             double begin = HostNow();
-            if (_flow && _previousNative) middleOut = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received];
-            CVPixelBufferRef middle = middleOut ? NULL : [self interpolateFrom:_previousFrame at:_previousTime to:input at:received];
+            CVPixelBufferRef middle = NULL;
+            if (_flow && _previousNative) {
+                middleOut = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received smallPrevious:_previousFrame smallCurrent:input rough:&middle];
+                if (middleOut) { CVPixelBufferRelease(middle); middle = NULL; }
+            } else {
+                middle = [self interpolateFrom:_previousFrame at:_previousTime to:input at:received];
+            }
             _interpSum += HostNow() - begin;
             if (middleOut) {
                 _interpolated++;
