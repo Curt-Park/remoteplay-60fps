@@ -494,13 +494,24 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
         [self draw:(plane ? _finishChromaPipeline : _finishLumaPipeline) into:target from:@[crisp, roughPlane ?: crisp, _settled, _apart]
              value:range commands:commands];
     }
-    if (drawn) {
-        [commands commit];
-        [commands waitUntilCompleted];
-        CVBufferPropagateAttachments(current, destination);
-        drawn = commands.status == MTLCommandBufferStatusCompleted;
+    if (!drawn) {
+        CVPixelBufferRelease(destination);
+        return NULL;
     }
-    if (!drawn) { CVPixelBufferRelease(destination); destination = NULL; }
+    CVBufferPropagateAttachments(current, destination);
+    // The frame is shown through the same command queue, which runs these passes first, so nothing waits for them here
+    // (4.6 ms a frame); only a dump reads the buffer from the CPU. Every buffer the passes touch is held until they end.
+    NSArray *held = @[(__bridge id)previous, (__bridge id)current, (__bridge id)forward, (__bridge id)backward, (__bridge id)destination,
+                      rough ? (__bridge id)rough : NSNull.null];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)held;
+        (void)keep;
+        if (done.status != MTLCommandBufferStatusCompleted && self->_failed++ == 0) {
+            fprintf(stderr, "smooth: flow warp failed: %s\n", done.error.localizedDescription.UTF8String);
+        }
+    }];
+    [commands commit];
+    if (_dumpDirectory) [commands waitUntilCompleted];
     return destination;
 }
 
