@@ -22,9 +22,10 @@ well. Not affiliated with Sony.
 
 ## Build and run
 
-Download the DMG from [Releases](https://github.com/Curt-Park/remoteplay-60fps/releases) and drag the
-app to Applications. It is not notarized, so on first launch allow it under System Settings >
-Privacy & Security > Open Anyway. To build it yourself:
+Download the zip from [Releases](https://github.com/Curt-Park/remoteplay-60fps/releases), unzip it and
+move the app to Applications. It is not notarized, so macOS blocks the first launch: allow it under
+System Settings > Privacy & Security > Open Anyway, or run
+`xattr -dr com.apple.quarantine /Applications/remoteplay-60fps.app`. To build it yourself:
 
 ```sh
 brew install qt@6 ffmpeg pkgconf opus openssl@3 cmake ninja nasm protobuf@29 speexdsp libplacebo \
@@ -38,7 +39,7 @@ git submodule update --init --recursive
 - `run.sh` starts the app and passes arguments on.
 - `./verify --match pid:<chiaki pid>` measures what really reaches the screen (needs Screen Recording
   permission).
-- `./package.sh <version>` builds the self-contained app, its DMG and a source archive in `dist/`.
+- `./package.sh <version>` builds the self-contained app, a zip and a DMG of it, and a source archive in `dist/`.
 
 ## How it works
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds dist/remoteplay-60fps.app with every library inside, a DMG of it, and a source archive that
+# Builds dist/remoteplay-60fps.app with every library inside, a zip and a DMG of it, and a source archive that
 # includes chiaki-ng, as the AGPL asks of a binary release. Follows chiaki-ng's own macOS release workflow.
 # Usage: ./package.sh <version>
 set -e
@@ -96,6 +96,10 @@ done
 
 codesign --force --deep --sign - --entitlements "$SRC/gui/entitlements.xml" "$APP"
 
+# Gatekeeper stops an app that is not notarized once at its first launch, and a DMG of it once more when it is opened,
+# so the zip is the shorter way in; the DMG stays for the drag-to-Applications window.
+ditto -c -k --keepParent "$APP" "$DIST/$NAME-$VERSION.zip"
+
 mkdir "$WORK/dmg"
 cp -a "$APP" "$WORK/dmg/"
 ln -s /Applications "$WORK/dmg/Applications"
@@ -110,4 +114,4 @@ set -- "@$WORK/top.tar"
 for part in "$WORK"/sub-*.tar; do set -- "$@" "@$part"; done
 tar -czf "$DIST/$NAME-$VERSION-source.tar.gz" "$@"
 
-echo "built $DIST/$NAME-$VERSION.dmg and $DIST/$NAME-$VERSION-source.tar.gz"
+echo "built $DIST/$NAME-$VERSION.zip, $DIST/$NAME-$VERSION.dmg and $DIST/$NAME-$VERSION-source.tar.gz"
