@@ -47,14 +47,13 @@ git submodule update --init --recursive
 2. **Take** each frame chiaki-ng decodes (`SmoothSubmit` in `smooth.m`) instead of its own view.
 3. **Drop repeats.** A 30 fps game in a 60 fps stream sends every frame twice; the second copy is
    recognised by its small difference from the first.
-4. **Make the middle frame** of each pair of game frames, in one of two ways chosen at start-up:
-   - *Fast Mac (M2 Pro and up):* `VTLowLatencyFrameInterpolation` at 1080p.
-   - *Slower Mac (a 1080p call over 25 ms; an M1 takes about 90):* only the interpolator's 720p
-     network is fast enough, and it smears the background in fast camera moves. So `VTOpticalFlow`
-     runs on 480x270 copies, each point takes the motion that best matches the two real frames, and a
-     Metal pass moves the stream's own 1080p pixels half way along it. The 720p network runs
-     alongside, and its picture is used only where the two results disagree at coarse scale (beside
-     fast-moving outlines, where only one real frame shows what is there).
+4. **Make the middle frame** of each pair of game frames from the stream's own pixels: `VTOpticalFlow`
+   runs on 480x270 copies, each point takes the motion that best matches the two real frames, and a
+   Metal pass moves the 1080p pixels half way along it. `VTLowLatencyFrameInterpolation` runs
+   alongside, and its picture is used only where the two results disagree at coarse scale (beside
+   fast-moving outlines, where only one real frame shows what is there). The interpolation runs at
+   1080p where a call fits in 25 ms (M2 Pro and up) and at 720p otherwise (an M1 takes about 90 ms
+   at 1080p).
 
    Scene cuts get no middle frame, and neither does a frame that arrives too soon after the previous
    one for a refresh to fit between them (menus, near-still pictures).

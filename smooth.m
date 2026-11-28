@@ -612,11 +612,12 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     _scaledPool = NewPool(config.destinationPixelBufferAttributes, kProcessFormat, kProcessWidth * 3 / 2, kProcessHeight * 3 / 2);
 }
 
-// The same for the flow path; returns the fastest warm call in seconds.
+// The same for the flow path with the network running beside it; returns the fastest warm call in seconds.
 - (double)warmUpFlow {
+    CVPixelBufferPoolRef inputPool = _fullPool ?: _smallPool;
     CVPixelBufferRef blankA = NULL, blankB = NULL;
-    CVPixelBufferPoolCreatePixelBuffer(NULL, _smallPool, &blankA);
-    CVPixelBufferPoolCreatePixelBuffer(NULL, _smallPool, &blankB);
+    CVPixelBufferPoolCreatePixelBuffer(NULL, inputPool, &blankA);
+    CVPixelBufferPoolCreatePixelBuffer(NULL, inputPool, &blankB);
     double fastest = 0;
     for (int round = 0; round < 3 && blankA && blankB; round++) {
         double begin = HostNow();
@@ -651,14 +652,20 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
         if (supported) [self startInterpolatorWidth:kProcessWidth height:kProcessHeight];
         call = [self warmUp];
     }
-    if (_debug) fprintf(stderr, "smooth: interpolating at %s, %.1f ms a call\n", _fullPool ? "1920x1080" : "1280x720", call * 1000);
-    // The 1280x720 network smears the background in fast camera moves, so there the middle is the stream's own pixels
-    // moved along the optical flow, and the network only fills in where that breaks.
-    if (!_fullPool) [self startFlow];
-    if (_flow) {
-        double flowCall = [self warmUpFlow];
-        if (_debug) fprintf(stderr, "smooth: middle frames from optical flow, %.1f ms a call\n", flowCall * 1000);
+    // Every Mac makes the middle the same way: the stream's own pixels moved along the optical flow, which keeps their
+    // texture, with the network's picture where that breaks. Only the network differs, and the 1920x1080 one must
+    // also fit beside the flow.
+    [self startFlow];
+    double flowCall = _flow ? [self warmUpFlow] : 0;
+    if (_flow && _fullPool && flowCall > kFullCallLimit) {
+        fprintf(stderr, "smooth: the flow with interpolation at 1920x1080 takes %.0f ms on this Mac, using 1280x720\n", flowCall * 1000);
+        [self stopInterpolator];
+        if (supported) [self startInterpolatorWidth:kProcessWidth height:kProcessHeight];
+        call = [self warmUp];
+        flowCall = [self warmUpFlow];
     }
+    if (_debug) fprintf(stderr, "smooth: interpolating at %s, %.1f ms a call\n", _fullPool ? "1920x1080" : "1280x720", call * 1000);
+    if (_debug && _flow) fprintf(stderr, "smooth: middle frames from optical flow, %.1f ms a call\n", flowCall * 1000);
     _failed = 0;
     _scaleSum = 0;
     _scaled = 0;
