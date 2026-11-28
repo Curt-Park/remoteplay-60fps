@@ -948,7 +948,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     texture.usage = _upscaler.outputTextureUsage | MTLTextureUsageShaderRead;
     texture.storageMode = MTLStorageModePrivate;
     _upscaled = [_device newTextureWithDescriptor:texture];
-    if (_debug) fprintf(stderr, "smooth: MetalFX scaling %zux%zu to %zux%zu, sharpen %.2f\n", width, height, fitWidth, fitHeight, _sharpen);
+    if (_debug) fprintf(stderr, "smooth: MetalFX scaling %zux%zu to %zux%zu, sharpen %.2f, grain %.2f\n", width, height, fitWidth, fitHeight, _sharpen, _grain * 10);
     return YES;
 }
 
