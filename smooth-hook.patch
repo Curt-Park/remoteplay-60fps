@@ -2,7 +2,7 @@ Changes to chiaki-ng v1.10.1, licensed like chiaki-ng itself (AGPL-3.0-only with
 SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 diff --git a/gui/CMakeLists.txt b/gui/CMakeLists.txt
-index 7e777e1f..adf7c37d 100755
+index 7e777e1f..eb81a136 100755
 --- a/gui/CMakeLists.txt
 +++ b/gui/CMakeLists.txt
 @@ -142,6 +142,23 @@ if(APPLE)
@@ -29,6 +29,19 @@ index 7e777e1f..adf7c37d 100755
  # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fanalyzer")
  set_target_properties(chiaki PROPERTIES
  		MACOSX_BUNDLE TRUE
+diff --git a/gui/src/qml/SettingsDialog.qml b/gui/src/qml/SettingsDialog.qml
+index bace3cae..3f371144 100644
+--- a/gui/src/qml/SettingsDialog.qml
++++ b/gui/src/qml/SettingsDialog.qml
+@@ -1406,7 +1406,7 @@ DialogView {
+                             case 1: rate = 2; break; // 360p
+                             case 2: rate = 6; break; // 540p
+                             case 3: rate = 10; break; // 720p
+-                            case 4: rate = 15; break; // 1080p
++                            case 4: rate = 30; break; // 1080p (smooth-anything raises the default from 15)
+                             }
+                             return rate;
+                         }
 diff --git a/gui/src/qmlbackend.cpp b/gui/src/qmlbackend.cpp
 index d188a790..8b59b81e 100644
 --- a/gui/src/qmlbackend.cpp
@@ -103,3 +116,20 @@ index 93e0afa3..95e5db47 100644
      {
          QMutexLocker locker(&render_schedule_mutex);
          if (render_scheduled) {
+diff --git a/gui/src/settings.cpp b/gui/src/settings.cpp
+index 8b5b9490..eb043e86 100644
+--- a/gui/src/settings.cpp
++++ b/gui/src/settings.cpp
+@@ -1119,6 +1119,12 @@ ChiakiConnectVideoProfile Settings::GetVideoProfileLocalPS5()
+ {
+ 	ChiakiConnectVideoProfile profile = {};
+ 	chiaki_connect_video_profile_preset(&profile, GetResolutionLocalPS5(), GetFPSLocalPS5());
++#ifdef CHIAKI_SMOOTH_ANYTHING
++	// smooth-anything: at the stock 15 Mbps a 1080p stream re-encodes each repeated frame so differently that repeats
++	// read as new frames, and fast camera moves leave compression marks the interpolation then carries along.
++	if(profile.width == 1920)
++		profile.bitrate = 30000;
++#endif
+ 	unsigned int bitrate = GetBitrateLocalPS5();
+ 	if(bitrate)
+ 		profile.bitrate = bitrate;

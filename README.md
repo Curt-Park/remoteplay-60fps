@@ -15,7 +15,8 @@ well. Not affiliated with Sony.
 
 - Apple silicon Mac, macOS 27. The 1080p interpolation network needs an M2 Pro or faster; an M1 moves
   the stream's pixels along the optical flow instead.
-- A PS5 registered in the app, streaming 1080p SDR
+- A PS5 registered in the app, streaming 1080p SDR. On the local network the stream defaults to 30 Mbps
+  instead of chiaki-ng's 15 (Settings > Video changes it)
 - Local Network access, or the app cannot reach the PS5. The downloaded app asks on first launch;
   a build run from a terminal uses the terminal's access (System Settings > Privacy & Security >
   Local Network)
