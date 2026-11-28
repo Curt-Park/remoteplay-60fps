@@ -60,7 +60,8 @@ git submodule update --init --recursive
    one for a refresh to fit between them (menus, near-still pictures).
 5. **Schedule** the middle frame and the untouched real frame on consecutive display refreshes.
 6. **Present** through a Metal layer in a child window over chiaki-ng, synced to the display refresh.
-   Every frame is upscaled to the window's pixels with MetalFX (at most 2x), sharpened, and given
+   Every frame is upscaled with MetalFX (at most 2x), sharpened, stretched the rest of the way to the
+   window's pixels with a bicubic filter, and given
    light film grain, which makes the difference in fine detail between real and generated frames
    harder to see. If frames start reaching the screen a refresh late, one present is left out to get
    back in step.

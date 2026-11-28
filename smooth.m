@@ -77,6 +77,22 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "    float3 weight = amount * (-1.0 / mix(8.0, 5.0, strength));\n"
     "    return float4(grain(saturate(((up + down + left + right) * weight + center) / (1.0 + 4.0 * weight)), in.position.xy, values), 1.0);\n"
     "}\n"
+    // The last stretch from MetalFX's 2x to a larger window: Catmull-Rom over 4x4 texels, taken as nine bilinear taps.
+    // Core Animation's bilinear stretch of the drawable blurred the picture MetalFX and the sharpening had just made.
+    "fragment float4 enlarge(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float4 &values [[buffer(0)]]) {\n"
+    "    float2 size = float2(image.get_width(), image.get_height());\n"
+    "    float2 place = in.uv * size, center = floor(place - 0.5) + 0.5, f = place - center;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2, t0 = (center - 1.0) / size, t12 = (center + w2 / w12) / size, t3 = (center + 2.0) / size;\n"
+    "    float3 color = (image.sample(smooth, float2(t0.x, t0.y)).rgb * w0.x + image.sample(smooth, float2(t12.x, t0.y)).rgb * w12.x\n"
+    "                    + image.sample(smooth, float2(t3.x, t0.y)).rgb * w3.x) * w0.y\n"
+    "                 + (image.sample(smooth, float2(t0.x, t12.y)).rgb * w0.x + image.sample(smooth, float2(t12.x, t12.y)).rgb * w12.x\n"
+    "                    + image.sample(smooth, float2(t3.x, t12.y)).rgb * w3.x) * w12.y\n"
+    "                 + (image.sample(smooth, float2(t0.x, t3.y)).rgb * w0.x + image.sample(smooth, float2(t12.x, t3.y)).rgb * w12.x\n"
+    "                    + image.sample(smooth, float2(t3.x, t3.y)).rgb * w3.x) * w3.y;\n"
+    "    return float4(grain(saturate(color), in.position.xy, values), 1.0);\n"
+    "}\n"
     // --- Middle frames from optical flow.
     // A quarter-size copy: four bilinear taps average each 4x4 block.
     "fragment float4 shrink(Out in [[stage_in]], texture2d<float> image [[texture(0)]]) {\n"
@@ -258,11 +274,11 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     id<MTLCommandQueue> _commands;
     id<MTLLibrary> _library;
     CVMetalTextureCacheRef _textures, _presentTextures;
-    id<MTLRenderPipelineState> _presentPipeline, _sharpenPipeline;
+    id<MTLRenderPipelineState> _presentPipeline, _sharpenPipeline, _enlargePipeline;
     CAMetalLayer *_layer;
     NSObject *_presentLock;
     id<MTLFXSpatialScaler> _upscaler;
-    id<MTLTexture> _converted, _upscaled;
+    id<MTLTexture> _converted, _upscaled, _sharpened;
     BOOL _upscale;
     float _sharpen, _grain, _grainSeed;
     size_t _viewPixelWidth, _viewPixelHeight;
@@ -792,7 +808,8 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     _presentPipeline = [self pipeline:@"ycbcr" format:MTLPixelFormatBGRA8Unorm];
     if (!_presentPipeline) return;
     _sharpenPipeline = [self pipeline:@"sharpen" format:MTLPixelFormatBGRA8Unorm];
-    if (!_sharpenPipeline) _upscale = NO;
+    _enlargePipeline = [self pipeline:@"enlarge" format:MTLPixelFormatBGRA8Unorm];
+    if (!_sharpenPipeline || !_enlargePipeline) _upscale = NO;
 
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = _device;
@@ -915,28 +932,30 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     if (next) [self present:next];
 }
 
-// Fits the frame into the view's pixels; returns NO when MetalFX is off or would not enlarge the frame.
+// Fits the frame into the view's pixels and sets the drawable's size to that; returns NO when MetalFX is off or would
+// not enlarge the frame. MetalFX itself goes to 2x at most, and `_sharpened` then exists for the stretch beyond it.
 - (BOOL)prepareUpscaleWidth:(size_t)width height:(size_t)height output:(CGSize *)output {
     if (!_upscale || !_viewPixelWidth || !_viewPixelHeight) return NO;
     size_t fitWidth = _viewPixelWidth, fitHeight = _viewPixelWidth * height / width;
     if (fitHeight > _viewPixelHeight) { fitHeight = _viewPixelHeight; fitWidth = _viewPixelHeight * width / height; }
     if (fitWidth <= width || fitHeight <= height) return NO;
-    // Past 2x MetalFX adds no detail, and at a 6016-pixel-wide backing it took 8–13 ms a frame next to the interpolator.
-    if (fitWidth > 2 * width) { fitWidth = 2 * width; fitHeight = 2 * height; }
     *output = CGSizeMake(fitWidth, fitHeight);
+    // Past 2x MetalFX adds no detail, and at a 6016-pixel-wide backing it took 8–13 ms a frame next to the interpolator.
+    size_t scaledWidth = MIN(fitWidth, 2 * width), scaledHeight = MIN(fitHeight, 2 * height);
+    BOOL stretch = fitWidth > scaledWidth;
     if (_upscaler && _upscaler.inputWidth == width && _upscaler.inputHeight == height
-        && _upscaler.outputWidth == fitWidth && _upscaler.outputHeight == fitHeight) return YES;
+        && _upscaler.outputWidth == scaledWidth && _upscaler.outputHeight == scaledHeight && stretch == (_sharpened != nil)) return YES;
     MTLFXSpatialScalerDescriptor *descriptor = [MTLFXSpatialScalerDescriptor new];
     descriptor.inputWidth = width;
     descriptor.inputHeight = height;
-    descriptor.outputWidth = fitWidth;
-    descriptor.outputHeight = fitHeight;
+    descriptor.outputWidth = scaledWidth;
+    descriptor.outputHeight = scaledHeight;
     descriptor.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
     descriptor.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
     descriptor.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
     _upscaler = [descriptor newSpatialScalerWithDevice:_device];
     if (!_upscaler) {
-        fprintf(stderr, "smooth: MetalFX cannot scale %zux%zu to %zux%zu, using plain scaling\n", width, height, fitWidth, fitHeight);
+        fprintf(stderr, "smooth: MetalFX cannot scale %zux%zu to %zux%zu, using plain scaling\n", width, height, scaledWidth, scaledHeight);
         _upscale = NO;
         return NO;
     }
@@ -944,11 +963,14 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     texture.usage = _upscaler.colorTextureUsage | MTLTextureUsageRenderTarget;
     texture.storageMode = MTLStorageModePrivate;
     _converted = [_device newTextureWithDescriptor:texture];
-    texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:fitWidth height:fitHeight mipmapped:NO];
+    texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:scaledWidth height:scaledHeight mipmapped:NO];
     texture.usage = _upscaler.outputTextureUsage | MTLTextureUsageShaderRead;
     texture.storageMode = MTLStorageModePrivate;
     _upscaled = [_device newTextureWithDescriptor:texture];
-    if (_debug) fprintf(stderr, "smooth: MetalFX scaling %zux%zu to %zux%zu, sharpen %.2f, grain %.2f\n", width, height, fitWidth, fitHeight, _sharpen, _grain * 10);
+    texture.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    _sharpened = stretch ? [_device newTextureWithDescriptor:texture] : nil;
+    if (_debug) fprintf(stderr, "smooth: MetalFX scaling %zux%zu to %zux%zu, shown at %zux%zu, sharpen %.2f, grain %.2f\n", width, height,
+                        scaledWidth, scaledHeight, fitWidth, fitHeight, _sharpen, _grain * 10);
     return YES;
 }
 
@@ -1021,8 +1043,13 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             _upscaler.inputContentWidth = width;
             _upscaler.inputContentHeight = height;
             [_upscaler encodeToCommandBuffer:commands];
-            last.x = _sharpen;
-            [self draw:_sharpenPipeline into:drawable.texture from:@[_upscaled] values:last commands:commands];
+            if (_sharpened) {
+                [self draw:_sharpenPipeline into:_sharpened from:@[_upscaled] value:_sharpen commands:commands];
+                [self draw:_enlargePipeline into:drawable.texture from:@[_sharpened] values:last commands:commands];
+            } else {
+                last.x = _sharpen;
+                [self draw:_sharpenPipeline into:drawable.texture from:@[_upscaled] values:last commands:commands];
+            }
         } else {
             last.x = fullRange;
             [self draw:_presentPipeline into:drawable.texture from:planes values:last commands:commands];
