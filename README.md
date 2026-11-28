@@ -13,7 +13,8 @@ well. Not affiliated with Sony.
 
 ## Requirements
 
-- Apple silicon Mac, macOS 27. 1080p interpolation needs an M2 Pro or faster; an M1 uses 720p.
+- Apple silicon Mac, macOS 27. The 1080p interpolation network needs an M2 Pro or faster; an M1 moves
+  the stream's pixels along the optical flow instead.
 - A PS5 registered in the app, streaming 1080p SDR
 - Local Network access, or the app cannot reach the PS5. The downloaded app asks on first launch;
   a build run from a terminal uses the terminal's access (System Settings > Privacy & Security >
@@ -47,8 +48,13 @@ in `dist/`.
 2. **Drop repeats.** A 30 fps game in a 60 fps stream sends every frame twice; the second copy is
    recognised by its small difference from the first.
 3. **Interpolate** the midpoint of two game frames with `VTLowLatencyFrameInterpolation` at 1080p.
-   If a warm-up call takes over 25 ms, it uses 720p and upscales the result with
-   `VTLowLatencySuperResolutionScaler`. Scene cuts get no middle frame, and neither does a frame that
+   If a warm-up call takes over 25 ms (an M1 needs about 88), only its 720p network is fast enough,
+   and that one smears the background in fast camera moves. The middle is then built from the
+   stream's own pixels: `VTOpticalFlow` runs on 480x270 copies, each point takes the motion that
+   matches the two real frames best, and a Metal pass moves the 1080p pixels half way along it. The
+   720p network runs alongside and its picture is used only where the two disagree at coarse scale,
+   beside fast-moving outlines, where only one real frame shows what is there. Scene cuts get no
+   middle frame, and neither does a frame that
    arrives too soon after the previous one for a refresh to fit between them (menus, near-still
    pictures whose copies all read as new); otherwise such frames booked two refreshes each and the
    delay grew past 200 ms.
@@ -71,11 +77,8 @@ downloaded app.
 | Variable | Effect |
 |---|---|
 | `SMOOTH_OFF=1` | Run as plain chiaki-ng |
-| `SMOOTH_INTERP_720=1` | Interpolate at 720p even on a Mac fast enough for 1080p |
-| `SMOOTH_FLOW=1` | Experimental: make middle frames by moving the stream's own pixels half way along `VTOpticalFlow` (run on 480x270 copies) instead of the interpolation network. Meant for Macs that fall back to 720p interpolation, whose network loses background texture in fast camera moves |
-| `SMOOTH_FLOW=2` | The same, taking the 720p interpolation network's picture where the two disagree at coarse scale (beside fast-moving outlines): fewer broken fragments there, at the price of the network's smear |
 | `SMOOTH_UPSCALE=0` | Let Core Animation stretch the frame instead of MetalFX upscaling and sharpening |
 | `SMOOTH_SHARPEN=<0–1>` | Sharpening strength after the MetalFX upscale. Default 0.7; 0 turns it off |
 | `SMOOTH_DEBUG=1` | Print frame rates, timings and delay every two seconds, and how many refreshes after its target each frame reached the screen (a steady offset is compositor latency; `shifts` counts changes, which show as judder; `resynced` counts the presents left out to get back in step after half a second of frames a refresh late) |
 | `SMOOTH_DIFF=1` | Print how each decoded frame was classified, with its arrival time and the values the decision used |
-| `SMOOTH_DUMP=<dir>` | Save up to 15 raw NV12 triples (previous real frame, middle, next real frame) during fast motion, for offline comparison. When interpolation runs below the stream's size, the two real frames are also saved at the stream's size (`na`, `nb`) |
+| `SMOOTH_DUMP=<dir>` | Save up to 15 raw NV12 triples (previous real frame, middle, next real frame) during fast motion, for offline comparison. If the middle was made by the 720p network alone, the triple is 720p and the two real frames are also saved at the stream's size (`na`, `nb`) |

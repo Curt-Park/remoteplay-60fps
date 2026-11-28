@@ -37,7 +37,7 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
 
 @implementation Smoother {
     dispatch_queue_t _queue;
-    BOOL _debug, _debugDiff, _prepared, _wantFull, _wantFlow, _wantRough;
+    BOOL _debug, _debugDiff, _prepared;
     int _failed;
 
     VTFrameProcessor *_processor;
@@ -112,9 +112,6 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
     _sourceInterval = 1.0 / 30.0;
     _debug = getenv("SMOOTH_DEBUG") != NULL;
     _debugDiff = getenv("SMOOTH_DIFF") != NULL;
-    _wantFull = getenv("SMOOTH_INTERP_720") == NULL;
-    _wantFlow = getenv("SMOOTH_FLOW") != NULL;
-    _wantRough = _wantFlow && atoi(getenv("SMOOTH_FLOW")) == 2;
     _upscale = !getenv("SMOOTH_UPSCALE") || atoi(getenv("SMOOTH_UPSCALE")) != 0;
     _sharpen = getenv("SMOOTH_SHARPEN") ? fminf(fmaxf(atof(getenv("SMOOTH_SHARPEN")), 0), 1) : 0.7f;
     if (getenv("SMOOTH_DUMP")) {
@@ -528,7 +525,7 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     _prepared = YES;
     BOOL supported = [VTLowLatencyFrameInterpolationConfiguration isSupported];
     // Above 1280x720's pixels the interpolator switches to a slower network whose middle frames are closer to the real ones.
-    if (supported && _wantFull && !_wantFlow) [self startInterpolatorWidth:kFullWidth height:kFullHeight];
+    if (supported) [self startInterpolatorWidth:kFullWidth height:kFullHeight];
     if (supported && !_processor) [self startInterpolatorWidth:kProcessWidth height:kProcessHeight];
     if ([VTLowLatencySuperResolutionScalerConfiguration isSupported]) {
         NSArray<NSNumber *> *factors = [VTLowLatencySuperResolutionScalerConfiguration supportedScaleFactorsForFrameWidth:kProcessWidth frameHeight:kProcessHeight];
@@ -544,7 +541,6 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     }
     VTPixelTransferSessionCreate(NULL, &_transfer);
     _smallPool = NewPool(nil, kProcessWidth, kProcessHeight);
-    if (_wantFlow) [self startFlow];
 
     double call = [self warmUp];
     // A slower Mac (an M1 takes about 100 ms at 1080p) would miss nearly every middle frame, so it keeps 1280x720.
@@ -555,6 +551,9 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
         call = [self warmUp];
     }
     if (_debug) fprintf(stderr, "smooth: interpolating at %s, %.1f ms a call\n", _fullPool ? "1920x1080" : "1280x720", call * 1000);
+    // The 1280x720 network smears the background in fast camera moves, so there the middle is the stream's own pixels
+    // moved along the optical flow, and the network only fills in where that breaks.
+    if (!_fullPool) [self startFlow];
     if (_flow) {
         CVPixelBufferRef blankA = NULL, blankB = NULL;
         CVPixelBufferPoolCreatePixelBuffer(NULL, _smallPool, &blankA);
@@ -1046,8 +1045,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             double begin = HostNow();
             CVPixelBufferRef middle = NULL;
             if (_flow && _previousNative) {
-                middleOut = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received smallPrevious:(_wantRough ? _previousFrame : NULL)
-                                       smallCurrent:(_wantRough ? input : NULL) rough:&middle];
+                middleOut = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received smallPrevious:_previousFrame smallCurrent:input rough:&middle];
                 if (middleOut) { CVPixelBufferRelease(middle); middle = NULL; }
             } else {
                 middle = [self interpolateFrom:_previousFrame at:_previousTime to:input at:received];
