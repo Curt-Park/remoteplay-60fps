@@ -13,7 +13,7 @@ static const double kFullCallLimit = 0.025;
 static const OSType kProcessFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 static const double kCommitLead = 0.013;
 static const double kRepeatRatio = 0.3;
-static const NSInteger kFlowWidth = 640, kFlowHeight = 360;
+static const NSInteger kFlowWidth = 480, kFlowHeight = 270;
 
 static double HostNow(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
 static CMTime HostTime(double seconds) { return CMTimeMakeWithSeconds(seconds, 1000000000); }
@@ -399,9 +399,9 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
         if (roughOut) *roughOut = rough; else CVPixelBufferRelease(rough);
         return NULL;
     }
-    if (!_previousFlowInput) _previousFlowInput = [self flowInput:previous];
+    if (!_previousFlowInput) _previousFlowInput = [self flowInput:(smallPrevious ?: previous)];
     CVPixelBufferRelease(_currentFlowInput);
-    _currentFlowInput = [self flowInput:current];
+    _currentFlowInput = [self flowInput:(smallCurrent ?: current)];
     CVPixelBufferRef forward = NULL, backward = NULL, destination = NULL;
     CVPixelBufferPoolCreatePixelBuffer(NULL, _flowFieldPool, &forward);
     CVPixelBufferPoolCreatePixelBuffer(NULL, _flowFieldPool, &backward);
