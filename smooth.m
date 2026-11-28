@@ -18,17 +18,198 @@ static const NSInteger kFlowWidth = 480, kFlowHeight = 270;
 static double HostNow(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
 static CMTime HostTime(double seconds) { return CMTimeMakeWithSeconds(seconds, 1000000000); }
 
-static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteger height) {
+static CVPixelBufferPoolRef NewPool(NSDictionary *base, OSType format, size_t width, size_t height) {
     NSMutableDictionary *attributes = [base mutableCopy] ?: [NSMutableDictionary dictionary];
     attributes[(id)kCVPixelBufferWidthKey] = @(width);
     attributes[(id)kCVPixelBufferHeightKey] = @(height);
-    attributes[(id)kCVPixelBufferPixelFormatTypeKey] = @(kProcessFormat);
+    attributes[(id)kCVPixelBufferPixelFormatTypeKey] = @(format);
     attributes[(id)kCVPixelBufferIOSurfacePropertiesKey] = @{};
     attributes[(id)kCVPixelBufferMetalCompatibilityKey] = @YES;
     CVPixelBufferPoolRef pool = NULL;
     CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &pool);
     return pool;
 }
+
+static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "struct Out { float4 position [[position]]; float2 uv; };\n"
+    "vertex Out fullscreen(uint id [[vertex_id]]) {\n"
+    "    float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    Out o; o.position = float4(p * 2.0 - 1.0, 0, 1); o.uv = float2(p.x, 1.0 - p.y); return o;\n"
+    "}\n"
+    "constexpr sampler smooth(address::clamp_to_edge, filter::linear);\n"
+    "constexpr sampler exact(address::clamp_to_edge, filter::nearest);\n"
+    // --- Output: colour conversion and sharpening.
+    "fragment float4 ycbcr(Out in [[stage_in]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]],\n"
+    "                      constant float &fullRange [[buffer(0)]]) {\n"
+    "    float y = luma.sample(smooth, in.uv).r;\n"
+    "    float2 c = chroma.sample(smooth, in.uv).rg - 0.5;\n"
+    "    if (fullRange < 0.5) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n"
+    "    return float4(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x, 1.0);\n"
+    "}\n"
+    // Contrast-adaptive sharpening (after AMD CAS): flat and already-contrasty pixels get less, so edges do not ring.
+    "fragment float4 sharpen(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float &strength [[buffer(0)]]) {\n"
+    "    uint2 p = uint2(in.position.xy), last = uint2(image.get_width() - 1, image.get_height() - 1);\n"
+    "    float3 center = image.read(p).rgb;\n"
+    "    if (strength <= 0.0) return float4(center, 1.0);\n"
+    "    float3 up = image.read(uint2(p.x, p.y > 0 ? p.y - 1 : 0)).rgb, down = image.read(uint2(p.x, min(p.y + 1, last.y))).rgb;\n"
+    "    float3 left = image.read(uint2(p.x > 0 ? p.x - 1 : 0, p.y)).rgb, right = image.read(uint2(min(p.x + 1, last.x), p.y)).rgb;\n"
+    "    float3 low = min(center, min(min(up, down), min(left, right)));\n"
+    "    float3 high = max(center, max(max(up, down), max(left, right)));\n"
+    "    float3 amount = sqrt(saturate(min(low, 1.0 - high) / max(high, 1e-4)));\n"
+    "    float3 weight = amount * (-1.0 / mix(8.0, 5.0, strength));\n"
+    "    return float4(saturate(((up + down + left + right) * weight + center) / (1.0 + 4.0 * weight)), 1.0);\n"
+    "}\n"
+    // --- Middle frames from optical flow.
+    // A quarter-size copy: four bilinear taps average each 4x4 block.
+    "fragment float4 shrink(Out in [[stage_in]], texture2d<float> image [[texture(0)]]) {\n"
+    "    float2 texel = 1.0 / float2(image.get_width(), image.get_height());\n"
+    "    return 0.25 * (image.sample(smooth, in.uv + texel * float2(-1, -1)) + image.sample(smooth, in.uv + texel * float2(1, -1))\n"
+    "                 + image.sample(smooth, in.uv + texel * float2(-1, 1)) + image.sample(smooth, in.uv + texel * float2(1, 1)));\n"
+    "}\n"
+    // What a motion through this point costs: how unlike the two real frames are at its two ends over a 3x3 grid of
+    // taps, plus up to 8 luma levels a tap for departing (by up to 8 pixels) from the flow measured here, less up to
+    // 20 levels a tap for structure at both ends. Sky matches sky and a plain panel matches itself under almost any
+    // motion; without the last two terms such matches punched holes in thin trunks and erased overlay icons.
+    "static float price(texture2d<float> first, texture2d<float> second, float2 uv, float2 motion, float2 here, float2 there, float2 toPixels) {\n"
+    "    float2 texel = 2.0 / float2(first.get_width(), first.get_height());\n"
+    "    float before[9], after[9];\n"
+    "    float unlike = 0.0, beforeMean = 0.0, afterMean = 0.0;\n"
+    "    for (int i = 0; i < 9; i++) {\n"
+    "        float2 at = uv + float2(i % 3 - 1, i / 3 - 1) * texel;\n"
+    "        before[i] = first.sample(smooth, at - 0.5 * motion).r;\n"
+    "        after[i] = second.sample(smooth, at + 0.5 * motion).r;\n"
+    "        unlike += abs(before[i] - after[i]);\n"
+    "        beforeMean += before[i] / 9.0;\n"
+    "        afterMean += after[i] / 9.0;\n"
+    "    }\n"
+    "    float beforeStructure = 0.0, afterStructure = 0.0;\n"
+    "    for (int i = 0; i < 9; i++) { beforeStructure += abs(before[i] - beforeMean) / 9.0; afterStructure += abs(after[i] - afterMean) / 9.0; }\n"
+    "    float departure = min(distance(motion * toPixels, here * toPixels), distance(motion * toPixels, there * toPixels));\n"
+    "    return unlike + 72.0 / 255.0 * min(departure, 8.0) / 8.0 - 4.5 * min(min(beforeStructure, afterStructure), 40.0 / 255.0);\n"
+    "}\n"
+    // The flow field is coarse and blends motions where a limb crosses the background, which doubled outlines. Each
+    // point instead takes, from the motions of the nearby flow cells and no motion at all (overlays), the best match.
+    "fragment float4 choose(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
+    "                       texture2d<float> forward [[texture(2)]], texture2d<float> backward [[texture(3)]],\n"
+    "                       constant float &pixelsPerCell [[buffer(0)]]) {\n"
+    "    float2 cell = 1.0 / float2(forward.get_width(), forward.get_height());\n"
+    "    float2 here = forward.sample(smooth, in.uv).rg * cell, there = -backward.sample(smooth, in.uv).rg * cell;\n"
+    "    float2 toPixels = pixelsPerCell / cell;\n"
+    "    float2 best = here;\n"
+    "    float bestError = price(first, second, in.uv, best, here, there, toPixels);\n"
+    "    float error = price(first, second, in.uv, there, here, there, toPixels);\n"
+    "    if (error < bestError) { bestError = error; best = there; }\n"
+    "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) for (int side = 0; side < 2; side++) {\n"
+    "        float2 at = in.uv + float2(x, y) * cell;\n"
+    "        float2 motion = side == 0 ? forward.sample(exact, at).rg * cell : -backward.sample(exact, at).rg * cell;\n"
+    "        error = price(first, second, in.uv, motion, here, there, toPixels);\n"
+    "        if (error < bestError) { bestError = error; best = motion; }\n"
+    "    }\n"
+    // A near, thin object moves a few pixels differently from every flow cell around it (a trunk 80 pixels against
+    // 88 for what is behind it), and off by that much it does not match itself. Nudging the best motion by 6 and
+    // then 3 pixels finds it before "no motion" is tried.
+    "    for (int round = 0; round < 2; round++) {\n"
+    "        float2 from = best;\n"
+    "        float reach = round == 0 ? 6.0 : 3.0;\n"
+    "        for (int i = 0; i < 4; i++) {\n"
+    "            float2 motion = from + (i < 2 ? float2(i == 0 ? reach : -reach, 0.0) : float2(0.0, i == 2 ? reach : -reach)) / toPixels;\n"
+    "            error = price(first, second, in.uv, motion, here, there, toPixels);\n"
+    "            if (error < bestError) { bestError = error; best = motion; }\n"
+    "        }\n"
+    "    }\n"
+    "    error = price(first, second, in.uv, float2(0.0), here, there, toPixels);\n"
+    "    if (error < bestError) { bestError = error; best = float2(0.0); }\n"
+    "    return float4(best, bestError, 1.0);\n"
+    "}\n"
+    // Removes stray choices by taking the most central of the 3x3 motions around a point. An average would invent
+    // motions between a limb's and the background's, and pixels moved by those drew thin lines around the character.
+    "fragment float4 settle(Out in [[stage_in]], texture2d<float> motion [[texture(0)]]) {\n"
+    "    float2 texel = 1.0 / float2(motion.get_width(), motion.get_height());\n"
+    "    float2 around[9];\n"
+    "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) around[(y + 1) * 3 + x + 1] = motion.sample(exact, in.uv + float2(x, y) * texel).rg;\n"
+    "    float2 best = around[4];\n"
+    "    float bestCost = 1e9;\n"
+    "    for (int i = 0; i < 9; i++) {\n"
+    "        float cost = 0.0;\n"
+    "        for (int j = 0; j < 9; j++) cost += distance(around[i], around[j]);\n"
+    "        if (cost < bestCost) { bestCost = cost; best = around[i]; }\n"
+    "    }\n"
+    "    float cost = 0.0;\n"
+    "    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) cost += motion.sample(exact, in.uv + float2(x, y) * texel).b / 25.0;\n"
+    "    return float4(best, cost, 1.0);\n"
+    "}\n"
+    // Beside a fast-moving outline only one real frame shows what is there, no motion matches, and the pixels brought
+    // in came out as hard fragments. The interpolation network is soft everywhere but coherent there, so the two are
+    // compared at coarse scale (3x3 quarter-size points) and the network's picture is used where they differ.
+    "static float4 native(float4 value, float range) {\n"
+    "    if (range > 1.5) return (value - 0.5) * (255.0 / 224.0) + 0.5;\n"
+    "    if (range > 0.5) return (value - 16.0 / 255.0) * (255.0 / 219.0);\n"
+    "    return value;\n"
+    "}\n"
+    "fragment float4 differ(Out in [[stage_in]], texture2d<float> crisp [[texture(0)]], texture2d<float> rough [[texture(1)]],\n"
+    "                       constant float &range [[buffer(0)]]) {\n"
+    "    float2 texel = 1.0 / float2(crisp.get_width(), crisp.get_height());\n"
+    "    float ours = 0.0, theirs = 0.0;\n"
+    "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
+    "        ours += crisp.sample(smooth, in.uv + float2(x, y) * texel).r;\n"
+    "        theirs += native(rough.sample(smooth, in.uv + float2(x, y) * texel), range).r;\n"
+    "    }\n"
+    "    return float4(abs(ours - theirs) / 9.0);\n"
+    "}\n"
+    // The network's picture takes over between 8 and 20 luma levels of coarse difference, or where the chosen motion
+    // cost between 6 and 16 levels a tap.
+    "fragment float4 finish(Out in [[stage_in]], texture2d<float> crisp [[texture(0)]], texture2d<float> rough [[texture(1)]],\n"
+    "                       texture2d<float> chosen [[texture(2)]], texture2d<float> apart [[texture(3)]],\n"
+    "                       constant float &range [[buffer(0)]]) {\n"
+    "    float4 sharp = crisp.sample(smooth, in.uv);\n"
+    "    float2 texel = 1.0 / float2(apart.get_width(), apart.get_height());\n"
+    "    float difference = 0.0;\n"
+    "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) difference += apart.sample(smooth, in.uv + float2(x, y) * texel).r / 9.0;\n"
+    "    float doubt = max(saturate((chosen.sample(smooth, in.uv).b * 255.0 / 9.0 - 6.0) / 10.0), saturate((difference * 255.0 - 8.0) / 12.0));\n"
+    "    if (doubt <= 0.0) return sharp;\n"
+    "    return mix(sharp, native(rough.sample(smooth, in.uv), range), doubt);\n"
+    "}\n"
+    "fragment float4 warp(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
+    "                     texture2d<float> chosen [[texture(2)]], texture2d<float> forward [[texture(3)]],\n"
+    "                     texture2d<float> backward [[texture(4)]], texture2d<float> firstLuma [[texture(5)]],\n"
+    "                     texture2d<float> secondLuma [[texture(6)]], constant float &pixelsPerCell [[buffer(0)]]) {\n"
+    "    float2 cell = 1.0 / float2(forward.get_width(), forward.get_height());\n"
+    // Blends the motion between the four chosen points around this pixel only where they agree within 2 pixels. Where
+    // they do not, the nearest point's motion left 4-pixel steps along outlines, so the pixel takes whichever of the
+    // four matches the two real frames best around it, at full size.
+    "    float2 size = float2(chosen.get_width(), chosen.get_height());\n"
+    "    float2 place = in.uv * size - 0.5, corner = floor(place), part = place - corner;\n"
+    "    float2 limit = size - 1.0;\n"
+    "    float2 m00 = chosen.read(uint2(clamp(corner, float2(0.0), limit))).rg, m10 = chosen.read(uint2(clamp(corner + float2(1, 0), float2(0.0), limit))).rg;\n"
+    "    float2 m01 = chosen.read(uint2(clamp(corner + float2(0, 1), float2(0.0), limit))).rg, m11 = chosen.read(uint2(clamp(corner + float2(1, 1), float2(0.0), limit))).rg;\n"
+    "    float2 motion = part.y < 0.5 ? (part.x < 0.5 ? m00 : m10) : (part.x < 0.5 ? m01 : m11);\n"
+    "    float2 toPixels = pixelsPerCell / cell;\n"
+    "    float spread = max(max(distance(m00 * toPixels, motion * toPixels), distance(m10 * toPixels, motion * toPixels)),\n"
+    "                       max(distance(m01 * toPixels, motion * toPixels), distance(m11 * toPixels, motion * toPixels)));\n"
+    "    if (spread < 2.0) {\n"
+    "        motion = mix(mix(m00, m10, part.x), mix(m01, m11, part.x), part.y);\n"
+    "    } else {\n"
+    "        float2 nearest = motion, options[4] = {m00, m10, m01, m11};\n"
+    "        float2 texel = 1.0 / float2(firstLuma.get_width(), firstLuma.get_height());\n"
+    "        float bestError = 1e9;\n"
+    "        for (int i = 0; i < 4; i++) {\n"
+    "            float error = all(options[i] == nearest) ? 0.0 : 9.0 / 255.0;\n"
+    "            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
+    "                float2 at = in.uv + float2(x, y) * texel;\n"
+    "                error += abs(firstLuma.sample(smooth, at - 0.5 * options[i]).r - secondLuma.sample(smooth, at + 0.5 * options[i]).r);\n"
+    "            }\n"
+    "            if (error < bestError) { bestError = error; motion = options[i]; }\n"
+    "        }\n"
+    "    }\n"
+    "    float2 fromFirst = in.uv - 0.5 * motion, fromSecond = in.uv + 0.5 * motion;\n"
+    // A source whose own flow disagrees with the motion is hidden or new in that frame, so the other one counts more.
+    "    float2 firstError = (forward.sample(smooth, fromFirst).rg * cell - motion) / cell * pixelsPerCell;\n"
+    "    float2 secondError = (-backward.sample(smooth, fromSecond).rg * cell - motion) / cell * pixelsPerCell;\n"
+    "    float firstWeight = 1.0 / (1.0 + 0.1 * dot(firstError, firstError)), secondWeight = 1.0 / (1.0 + 0.1 * dot(secondError, secondError));\n"
+    "    if (any(fromFirst < 0.0) || any(fromFirst > 1.0)) firstWeight *= 0.001;\n"
+    "    if (any(fromSecond < 0.0) || any(fromSecond > 1.0)) secondWeight *= 0.001;\n"
+    "    return (firstWeight * first.sample(smooth, fromFirst) + secondWeight * second.sample(smooth, fromSecond)) / (firstWeight + secondWeight);\n"
+    "}\n";
 
 @interface Smoother : NSObject
 - (void)submit:(CVPixelBufferRef)frame;
@@ -48,7 +229,6 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
     VTPixelTransferSessionRef _transfer;
 
     VTFrameProcessor *_flow;
-    OSType _flowInputFormat;
     CVPixelBufferPoolRef _flowInputPool, _flowFieldPool, _warpPool;
     CVPixelBufferRef _previousFlowInput, _currentFlowInput;
     id<MTLRenderPipelineState> _shrinkPipeline, _choosePipeline, _settlePipeline, _warpLumaPipeline, _warpChromaPipeline;
@@ -58,6 +238,7 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
 
     id<MTLDevice> _device;
     id<MTLCommandQueue> _commands;
+    id<MTLLibrary> _library;
     CVMetalTextureCacheRef _textures, _presentTextures;
     id<MTLRenderPipelineState> _presentPipeline, _sharpenPipeline;
     CAMetalLayer *_layer;
@@ -125,6 +306,21 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
     return self;
 }
 
+// The output is set up on the main thread and the flow warp on the frame queue, so the library is compiled under a lock.
+- (id<MTLRenderPipelineState>)pipeline:(NSString *)fragment format:(MTLPixelFormat)format {
+    NSError *error = nil;
+    @synchronized (self) {
+        if (!_library) _library = [_device newLibraryWithSource:kShaders options:nil error:&error];
+    }
+    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.vertexFunction = [_library newFunctionWithName:@"fullscreen"];
+    descriptor.fragmentFunction = [_library newFunctionWithName:fragment];
+    descriptor.colorAttachments[0].pixelFormat = format;
+    id<MTLRenderPipelineState> pipeline = _library ? [_device newRenderPipelineStateWithDescriptor:descriptor error:&error] : nil;
+    if (!pipeline) fprintf(stderr, "smooth: cannot set up the %s pass: %s\n", fragment.UTF8String, error.localizedDescription.UTF8String);
+    return pipeline;
+}
+
 - (BOOL)startInterpolatorWidth:(NSInteger)width height:(NSInteger)height {
     VTLowLatencyFrameInterpolationConfiguration *config =
         [[VTLowLatencyFrameInterpolationConfiguration alloc] initWithFrameWidth:width frameHeight:height numberOfInterpolatedFrames:1];
@@ -136,9 +332,9 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
         return NO;
     }
     _processor = processor;
-    _middlePool = NewPool(config.destinationPixelBufferAttributes, width, height);
+    _middlePool = NewPool(config.destinationPixelBufferAttributes, kProcessFormat, width, height);
     // Built from the interpolator's own source attributes, which above 1280x720 can ask for padded buffers.
-    if (width != kProcessWidth) _fullPool = NewPool(config.sourcePixelBufferAttributes, width, height);
+    if (width != kProcessWidth) _fullPool = NewPool(config.sourcePixelBufferAttributes, kProcessFormat, width, height);
     return YES;
 }
 
@@ -149,14 +345,6 @@ static CVPixelBufferPoolRef NewPool(NSDictionary *base, NSInteger width, NSInteg
     _middlePool = NULL;
     CVPixelBufferPoolRelease(_fullPool);
     _fullPool = NULL;
-}
-
-static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t height) {
-    NSDictionary *attributes = @{(id)kCVPixelBufferWidthKey: @(width), (id)kCVPixelBufferHeightKey: @(height), (id)kCVPixelBufferPixelFormatTypeKey: @(format),
-                                 (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES};
-    CVPixelBufferPoolRef pool = NULL;
-    CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &pool);
-    return pool;
 }
 
 // Optical flow on small copies, then the stream's own pixels moved half way along it: the middle keeps their texture,
@@ -171,194 +359,22 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
         fprintf(stderr, "smooth: optical flow unavailable: %s\n", error ? error.description.UTF8String : "size rejected");
         return;
     }
-    static NSString *const shader = @"#include <metal_stdlib>\nusing namespace metal;\n"
-        "struct Out { float4 position [[position]]; float2 uv; };\n"
-        "vertex Out fullscreen(uint id [[vertex_id]]) {\n"
-        "    float2 p = float2((id << 1) & 2, id & 2);\n"
-        "    Out o; o.position = float4(p * 2.0 - 1.0, 0, 1); o.uv = float2(p.x, 1.0 - p.y); return o;\n"
-        "}\n"
-        "constexpr sampler smooth(address::clamp_to_edge, filter::linear);\n"
-        "constexpr sampler exact(address::clamp_to_edge, filter::nearest);\n"
-        // A quarter-size copy: four bilinear taps average each 4x4 block.
-        "fragment float4 shrink(Out in [[stage_in]], texture2d<float> image [[texture(0)]]) {\n"
-        "    float2 texel = 1.0 / float2(image.get_width(), image.get_height());\n"
-        "    return 0.25 * (image.sample(smooth, in.uv + texel * float2(-1, -1)) + image.sample(smooth, in.uv + texel * float2(1, -1))\n"
-        "                 + image.sample(smooth, in.uv + texel * float2(-1, 1)) + image.sample(smooth, in.uv + texel * float2(1, 1)));\n"
-        "}\n"
-        // What a motion through this point costs: how unlike the two real frames are at its two ends over a 3x3 grid of
-        // taps, plus up to 8 luma levels a tap for departing (by up to 8 pixels) from the flow measured here, less up to
-        // 20 levels a tap for structure at both ends. Sky matches sky and a plain panel matches itself under almost any
-        // motion; without the last two terms such matches punched holes in thin trunks and erased overlay icons.
-        "static float price(texture2d<float> first, texture2d<float> second, float2 uv, float2 motion, float2 here, float2 there, float2 toPixels) {\n"
-        "    float2 texel = 2.0 / float2(first.get_width(), first.get_height());\n"
-        "    float before[9], after[9];\n"
-        "    float unlike = 0.0, beforeMean = 0.0, afterMean = 0.0;\n"
-        "    for (int i = 0; i < 9; i++) {\n"
-        "        float2 at = uv + float2(i % 3 - 1, i / 3 - 1) * texel;\n"
-        "        before[i] = first.sample(smooth, at - 0.5 * motion).r;\n"
-        "        after[i] = second.sample(smooth, at + 0.5 * motion).r;\n"
-        "        unlike += abs(before[i] - after[i]);\n"
-        "        beforeMean += before[i] / 9.0;\n"
-        "        afterMean += after[i] / 9.0;\n"
-        "    }\n"
-        "    float beforeStructure = 0.0, afterStructure = 0.0;\n"
-        "    for (int i = 0; i < 9; i++) { beforeStructure += abs(before[i] - beforeMean) / 9.0; afterStructure += abs(after[i] - afterMean) / 9.0; }\n"
-        "    float departure = min(distance(motion * toPixels, here * toPixels), distance(motion * toPixels, there * toPixels));\n"
-        "    return unlike + 72.0 / 255.0 * min(departure, 8.0) / 8.0 - 4.5 * min(min(beforeStructure, afterStructure), 40.0 / 255.0);\n"
-        "}\n"
-        // The flow field is coarse and blends motions where a limb crosses the background, which doubled outlines. Each
-        // point instead takes, from the motions of the nearby flow cells and no motion at all (overlays), the best match.
-        "fragment float4 choose(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
-        "                       texture2d<float> forward [[texture(2)]], texture2d<float> backward [[texture(3)]],\n"
-        "                       constant float &pixelsPerCell [[buffer(0)]]) {\n"
-        "    float2 cell = 1.0 / float2(forward.get_width(), forward.get_height());\n"
-        "    float2 here = forward.sample(smooth, in.uv).rg * cell, there = -backward.sample(smooth, in.uv).rg * cell;\n"
-        "    float2 toPixels = pixelsPerCell / cell;\n"
-        "    float2 best = here;\n"
-        "    float bestError = price(first, second, in.uv, best, here, there, toPixels);\n"
-        "    float error = price(first, second, in.uv, there, here, there, toPixels);\n"
-        "    if (error < bestError) { bestError = error; best = there; }\n"
-        "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) for (int side = 0; side < 2; side++) {\n"
-        "        float2 at = in.uv + float2(x, y) * cell;\n"
-        "        float2 motion = side == 0 ? forward.sample(exact, at).rg * cell : -backward.sample(exact, at).rg * cell;\n"
-        "        error = price(first, second, in.uv, motion, here, there, toPixels);\n"
-        "        if (error < bestError) { bestError = error; best = motion; }\n"
-        "    }\n"
-        // A near, thin object moves a few pixels differently from every flow cell around it (a trunk 80 pixels against
-        // 88 for what is behind it), and off by that much it does not match itself. Nudging the best motion by 6 and
-        // then 3 pixels finds it before "no motion" is tried.
-        "    for (int round = 0; round < 2; round++) {\n"
-        "        float2 from = best;\n"
-        "        float reach = round == 0 ? 6.0 : 3.0;\n"
-        "        for (int i = 0; i < 4; i++) {\n"
-        "            float2 motion = from + (i < 2 ? float2(i == 0 ? reach : -reach, 0.0) : float2(0.0, i == 2 ? reach : -reach)) / toPixels;\n"
-        "            error = price(first, second, in.uv, motion, here, there, toPixels);\n"
-        "            if (error < bestError) { bestError = error; best = motion; }\n"
-        "        }\n"
-        "    }\n"
-        "    error = price(first, second, in.uv, float2(0.0), here, there, toPixels);\n"
-        "    if (error < bestError) { bestError = error; best = float2(0.0); }\n"
-        "    return float4(best, bestError, 1.0);\n"
-        "}\n"
-        // Removes stray choices by taking the most central of the 3x3 motions around a point. An average would invent
-        // motions between a limb's and the background's, and pixels moved by those drew thin lines around the character.
-        "fragment float4 settle(Out in [[stage_in]], texture2d<float> motion [[texture(0)]]) {\n"
-        "    float2 texel = 1.0 / float2(motion.get_width(), motion.get_height());\n"
-        "    float2 around[9];\n"
-        "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) around[(y + 1) * 3 + x + 1] = motion.sample(exact, in.uv + float2(x, y) * texel).rg;\n"
-        "    float2 best = around[4];\n"
-        "    float bestCost = 1e9;\n"
-        "    for (int i = 0; i < 9; i++) {\n"
-        "        float cost = 0.0;\n"
-        "        for (int j = 0; j < 9; j++) cost += distance(around[i], around[j]);\n"
-        "        if (cost < bestCost) { bestCost = cost; best = around[i]; }\n"
-        "    }\n"
-        "    float cost = 0.0;\n"
-        "    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) cost += motion.sample(exact, in.uv + float2(x, y) * texel).b / 25.0;\n"
-        "    return float4(best, cost, 1.0);\n"
-        "}\n"
-        // Beside a fast-moving outline only one real frame shows what is there, no motion matches, and the pixels brought
-        // in came out as hard fragments. The interpolation network is soft everywhere but coherent there, so the two are
-        // compared at coarse scale (3x3 quarter-size points) and the network's picture is used where they differ.
-        "static float4 native(float4 value, float range) {\n"
-        "    if (range > 1.5) return (value - 0.5) * (255.0 / 224.0) + 0.5;\n"
-        "    if (range > 0.5) return (value - 16.0 / 255.0) * (255.0 / 219.0);\n"
-        "    return value;\n"
-        "}\n"
-        "fragment float4 differ(Out in [[stage_in]], texture2d<float> crisp [[texture(0)]], texture2d<float> rough [[texture(1)]],\n"
-        "                       constant float &range [[buffer(0)]]) {\n"
-        "    float2 texel = 1.0 / float2(crisp.get_width(), crisp.get_height());\n"
-        "    float ours = 0.0, theirs = 0.0;\n"
-        "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
-        "        ours += crisp.sample(smooth, in.uv + float2(x, y) * texel).r;\n"
-        "        theirs += native(rough.sample(smooth, in.uv + float2(x, y) * texel), range).r;\n"
-        "    }\n"
-        "    return float4(abs(ours - theirs) / 9.0);\n"
-        "}\n"
-        // The network's picture takes over between 8 and 20 luma levels of coarse difference, or where the chosen motion
-        // cost between 6 and 16 levels a tap.
-        "fragment float4 finish(Out in [[stage_in]], texture2d<float> crisp [[texture(0)]], texture2d<float> rough [[texture(1)]],\n"
-        "                       texture2d<float> chosen [[texture(2)]], texture2d<float> apart [[texture(3)]],\n"
-        "                       constant float &range [[buffer(0)]]) {\n"
-        "    float4 sharp = crisp.sample(smooth, in.uv);\n"
-        "    float2 texel = 1.0 / float2(apart.get_width(), apart.get_height());\n"
-        "    float difference = 0.0;\n"
-        "    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) difference += apart.sample(smooth, in.uv + float2(x, y) * texel).r / 9.0;\n"
-        "    float doubt = max(saturate((chosen.sample(smooth, in.uv).b * 255.0 / 9.0 - 6.0) / 10.0), saturate((difference * 255.0 - 8.0) / 12.0));\n"
-        "    if (doubt <= 0.0) return sharp;\n"
-        "    return mix(sharp, native(rough.sample(smooth, in.uv), range), doubt);\n"
-        "}\n"
-        "fragment float4 warp(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
-        "                     texture2d<float> chosen [[texture(2)]], texture2d<float> forward [[texture(3)]],\n"
-        "                     texture2d<float> backward [[texture(4)]], texture2d<float> firstLuma [[texture(5)]],\n"
-        "                     texture2d<float> secondLuma [[texture(6)]], constant float &pixelsPerCell [[buffer(0)]]) {\n"
-        "    float2 cell = 1.0 / float2(forward.get_width(), forward.get_height());\n"
-        // Blends the motion between the four chosen points around this pixel only where they agree within 2 pixels. Where
-        // they do not, the nearest point's motion left 4-pixel steps along outlines, so the pixel takes whichever of the
-        // four matches the two real frames best around it, at full size.
-        "    float2 size = float2(chosen.get_width(), chosen.get_height());\n"
-        "    float2 place = in.uv * size - 0.5, corner = floor(place), part = place - corner;\n"
-        "    float2 limit = size - 1.0;\n"
-        "    float2 m00 = chosen.read(uint2(clamp(corner, float2(0.0), limit))).rg, m10 = chosen.read(uint2(clamp(corner + float2(1, 0), float2(0.0), limit))).rg;\n"
-        "    float2 m01 = chosen.read(uint2(clamp(corner + float2(0, 1), float2(0.0), limit))).rg, m11 = chosen.read(uint2(clamp(corner + float2(1, 1), float2(0.0), limit))).rg;\n"
-        "    float2 motion = part.y < 0.5 ? (part.x < 0.5 ? m00 : m10) : (part.x < 0.5 ? m01 : m11);\n"
-        "    float2 toPixels = pixelsPerCell / cell;\n"
-        "    float spread = max(max(distance(m00 * toPixels, motion * toPixels), distance(m10 * toPixels, motion * toPixels)),\n"
-        "                       max(distance(m01 * toPixels, motion * toPixels), distance(m11 * toPixels, motion * toPixels)));\n"
-        "    if (spread < 2.0) {\n"
-        "        motion = mix(mix(m00, m10, part.x), mix(m01, m11, part.x), part.y);\n"
-        "    } else {\n"
-        "        float2 nearest = motion, options[4] = {m00, m10, m01, m11};\n"
-        "        float2 texel = 1.0 / float2(firstLuma.get_width(), firstLuma.get_height());\n"
-        "        float bestError = 1e9;\n"
-        "        for (int i = 0; i < 4; i++) {\n"
-        "            float error = all(options[i] == nearest) ? 0.0 : 9.0 / 255.0;\n"
-        "            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
-        "                float2 at = in.uv + float2(x, y) * texel;\n"
-        "                error += abs(firstLuma.sample(smooth, at - 0.5 * options[i]).r - secondLuma.sample(smooth, at + 0.5 * options[i]).r);\n"
-        "            }\n"
-        "            if (error < bestError) { bestError = error; motion = options[i]; }\n"
-        "        }\n"
-        "    }\n"
-        "    float2 fromFirst = in.uv - 0.5 * motion, fromSecond = in.uv + 0.5 * motion;\n"
-        // A source whose own flow disagrees with the motion is hidden or new in that frame, so the other one counts more.
-        "    float2 firstError = (forward.sample(smooth, fromFirst).rg * cell - motion) / cell * pixelsPerCell;\n"
-        "    float2 secondError = (-backward.sample(smooth, fromSecond).rg * cell - motion) / cell * pixelsPerCell;\n"
-        "    float firstWeight = 1.0 / (1.0 + 0.1 * dot(firstError, firstError)), secondWeight = 1.0 / (1.0 + 0.1 * dot(secondError, secondError));\n"
-        "    if (any(fromFirst < 0.0) || any(fromFirst > 1.0)) firstWeight *= 0.001;\n"
-        "    if (any(fromSecond < 0.0) || any(fromSecond > 1.0)) secondWeight *= 0.001;\n"
-        "    return (firstWeight * first.sample(smooth, fromFirst) + secondWeight * second.sample(smooth, fromSecond)) / (firstWeight + secondWeight);\n"
-        "}\n";
-    id<MTLLibrary> library = [_device newLibraryWithSource:shader options:nil error:&error];
-    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
-    descriptor.vertexFunction = [library newFunctionWithName:@"fullscreen"];
-    NSArray *stages = @[@[@"shrink", @(MTLPixelFormatR8Unorm)], @[@"choose", @(MTLPixelFormatRGBA16Float)], @[@"settle", @(MTLPixelFormatRGBA16Float)],
-                        @[@"warp", @(MTLPixelFormatR8Unorm)], @[@"warp", @(MTLPixelFormatRG8Unorm)],
-                        @[@"finish", @(MTLPixelFormatR8Unorm)], @[@"finish", @(MTLPixelFormatRG8Unorm)], @[@"differ", @(MTLPixelFormatR8Unorm)]];
-    NSMutableArray<id<MTLRenderPipelineState>> *pipelines = [NSMutableArray array];
-    for (NSArray *stage in stages) {
-        descriptor.fragmentFunction = [library newFunctionWithName:stage[0]];
-        descriptor.colorAttachments[0].pixelFormat = [stage[1] unsignedIntegerValue];
-        id<MTLRenderPipelineState> pipeline = library ? [_device newRenderPipelineStateWithDescriptor:descriptor error:&error] : nil;
-        if (pipeline) [pipelines addObject:pipeline];
-    }
-    if (pipelines.count != stages.count) {
-        fprintf(stderr, "smooth: cannot set up the flow warp: %s\n", error.localizedDescription.UTF8String);
+    _shrinkPipeline = [self pipeline:@"shrink" format:MTLPixelFormatR8Unorm];
+    _choosePipeline = [self pipeline:@"choose" format:MTLPixelFormatRGBA16Float];
+    _settlePipeline = [self pipeline:@"settle" format:MTLPixelFormatRGBA16Float];
+    _differPipeline = [self pipeline:@"differ" format:MTLPixelFormatR8Unorm];
+    _warpLumaPipeline = [self pipeline:@"warp" format:MTLPixelFormatR8Unorm];
+    _warpChromaPipeline = [self pipeline:@"warp" format:MTLPixelFormatRG8Unorm];
+    _finishLumaPipeline = [self pipeline:@"finish" format:MTLPixelFormatR8Unorm];
+    _finishChromaPipeline = [self pipeline:@"finish" format:MTLPixelFormatRG8Unorm];
+    if (!_shrinkPipeline || !_choosePipeline || !_settlePipeline || !_differPipeline || !_warpLumaPipeline || !_warpChromaPipeline
+        || !_finishLumaPipeline || !_finishChromaPipeline) {
         [flow endSession];
         return;
     }
-    _shrinkPipeline = pipelines[0];
-    _choosePipeline = pipelines[1];
-    _settlePipeline = pipelines[2];
-    _warpLumaPipeline = pipelines[3];
-    _warpChromaPipeline = pipelines[4];
-    _finishLumaPipeline = pipelines[5];
-    _finishChromaPipeline = pipelines[6];
-    _differPipeline = pipelines[7];
     NSDictionary *field = config.destinationPixelBufferAttributes;
-    _flowInputFormat = config.frameSupportedPixelFormats.firstObject.unsignedIntValue;
-    _flowInputPool = NewPlainPool(_flowInputFormat, kFlowWidth, kFlowHeight);
-    _flowFieldPool = NewPlainPool(kCVPixelFormatType_TwoComponent16Half, [field[(id)kCVPixelBufferWidthKey] unsignedLongValue],
+    _flowInputPool = NewPool(nil, config.frameSupportedPixelFormats.firstObject.unsignedIntValue, kFlowWidth, kFlowHeight);
+    _flowFieldPool = NewPool(nil, kCVPixelFormatType_TwoComponent16Half, [field[(id)kCVPixelBufferWidthKey] unsignedLongValue],
                                   [field[(id)kCVPixelBufferHeightKey] unsignedLongValue]);
     _flow = flow;
 }
@@ -381,122 +397,139 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     return CVMetalTextureGetTexture((__bridge CVMetalTextureRef)keep.lastObject);
 }
 
-// `rough` receives the interpolation network's frame for the same pair, made meanwhile on another thread from the small
-// copies; the caller owns it and shows it if this returns NULL.
-- (CVPixelBufferRef)flowMiddleFrom:(CVPixelBufferRef)previous at:(double)previousTime to:(CVPixelBufferRef)current at:(double)currentTime
-                     smallPrevious:(CVPixelBufferRef)smallPrevious smallCurrent:(CVPixelBufferRef)smallCurrent rough:(CVPixelBufferRef *)roughOut {
-    OSType format = CVPixelBufferGetPixelFormatType(current);
-    size_t width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current);
-    __block CVPixelBufferRef rough = NULL;
-    dispatch_group_t network = dispatch_group_create();
-    if (smallPrevious && smallCurrent) dispatch_group_async(network, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        rough = [self interpolateFrom:smallPrevious at:previousTime to:smallCurrent at:currentTime];
-    });
-    if (CVPixelBufferGetPixelFormatType(previous) != format || CVPixelBufferGetWidth(previous) != width || CVPixelBufferGetHeight(previous) != height) {
-        dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
-        if (roughOut) *roughOut = rough; else CVPixelBufferRelease(rough);
-        return NULL;
-    }
-    if (!_previousFlowInput) _previousFlowInput = [self flowInput:(smallPrevious ?: previous)];
+// Fills the two fields with the motion between the pair, in flow cells, measured on small RGB copies.
+- (BOOL)measureFlowFrom:(CVPixelBufferRef)previous at:(double)previousTime to:(CVPixelBufferRef)current at:(double)currentTime
+                forward:(CVPixelBufferRef)forward backward:(CVPixelBufferRef)backward {
+    if (!_previousFlowInput) _previousFlowInput = [self flowInput:previous];
     CVPixelBufferRelease(_currentFlowInput);
-    _currentFlowInput = [self flowInput:(smallCurrent ?: current)];
-    CVPixelBufferRef forward = NULL, backward = NULL, destination = NULL;
-    CVPixelBufferPoolCreatePixelBuffer(NULL, _flowFieldPool, &forward);
-    CVPixelBufferPoolCreatePixelBuffer(NULL, _flowFieldPool, &backward);
+    _currentFlowInput = [self flowInput:current];
+    if (!_previousFlowInput || !_currentFlowInput || !forward || !backward) return NO;
+    VTFrameProcessorFrame *source = [[VTFrameProcessorFrame alloc] initWithBuffer:_previousFlowInput presentationTimeStamp:HostTime(previousTime)];
+    VTFrameProcessorFrame *next = [[VTFrameProcessorFrame alloc] initWithBuffer:_currentFlowInput presentationTimeStamp:HostTime(currentTime)];
+    VTFrameProcessorOpticalFlow *field = [[VTFrameProcessorOpticalFlow alloc] initWithForwardFlow:forward backwardFlow:backward];
+    VTOpticalFlowParameters *parameters = (source && next && field) ?
+        [[VTOpticalFlowParameters alloc] initWithSourceFrame:source nextFrame:next submissionMode:VTOpticalFlowParametersSubmissionModeRandom
+                                      destinationOpticalFlow:field] : nil;
+    NSError *error = nil;
+    if (parameters && [_flow processWithParameters:parameters error:&error]) return YES;
+    if (_failed++ == 0) fprintf(stderr, "smooth: optical flow failed: %s\n", error ? error.description.UTF8String : "frames rejected");
+    return NO;
+}
+
+// The textures the warp passes write into, remade when the stream's size changes.
+- (BOOL)sizeWarpTexturesWidth:(size_t)width height:(size_t)height {
+    if (_chosen && _chosen.width == width / 4 && _chosen.height == height / 4) return YES;
+    id<MTLTexture> (^make)(MTLPixelFormat, size_t, size_t) = ^(MTLPixelFormat format, size_t textureWidth, size_t textureHeight) {
+        MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:textureWidth height:textureHeight mipmapped:NO];
+        descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        descriptor.storageMode = MTLStorageModePrivate;
+        return [self->_device newTextureWithDescriptor:descriptor];
+    };
+    _quarterFirst = make(MTLPixelFormatR8Unorm, width / 4, height / 4);
+    _quarterSecond = make(MTLPixelFormatR8Unorm, width / 4, height / 4);
+    _quarterCrisp = make(MTLPixelFormatR8Unorm, width / 4, height / 4);
+    _quarterRough = make(MTLPixelFormatR8Unorm, width / 4, height / 4);
+    _apart = make(MTLPixelFormatR8Unorm, width / 4, height / 4);
+    _chosen = make(MTLPixelFormatRGBA16Float, width / 4, height / 4);
+    _settled = make(MTLPixelFormatRGBA16Float, width / 4, height / 4);
+    _crispLuma = make(MTLPixelFormatR8Unorm, width, height);
+    _crispChroma = make(MTLPixelFormatRG8Unorm, width / 2, height / 2);
+    return _quarterFirst && _quarterSecond && _quarterCrisp && _quarterRough && _apart && _chosen && _settled && _crispLuma && _crispChroma;
+}
+
+// A buffer like `frame` for the middle, from a pool remade when the stream's size or format changes.
+- (CVPixelBufferRef)warpBufferLike:(CVPixelBufferRef)frame {
+    OSType format = CVPixelBufferGetPixelFormatType(frame);
+    size_t width = CVPixelBufferGetWidth(frame), height = CVPixelBufferGetHeight(frame);
     if (_warpPool) {
         NSDictionary *made = (__bridge NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(_warpPool);
         if ([made[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] != format || [made[(id)kCVPixelBufferWidthKey] unsignedLongValue] != width
             || [made[(id)kCVPixelBufferHeightKey] unsignedLongValue] != height) { CVPixelBufferPoolRelease(_warpPool); _warpPool = NULL; }
     }
-    if (!_warpPool) _warpPool = NewPlainPool(format, width, height);
-    CVPixelBufferPoolCreatePixelBuffer(NULL, _warpPool, &destination);
+    if (!_warpPool) _warpPool = NewPool(nil, format, width, height);
+    CVPixelBufferRef buffer = NULL;
+    CVPixelBufferPoolCreatePixelBuffer(NULL, _warpPool, &buffer);
+    return buffer;
+}
 
-    BOOL done = NO;
-    if (_previousFlowInput && _currentFlowInput && forward && backward && destination) {
-        VTFrameProcessorFrame *source = [[VTFrameProcessorFrame alloc] initWithBuffer:_previousFlowInput presentationTimeStamp:HostTime(previousTime)];
-        VTFrameProcessorFrame *next = [[VTFrameProcessorFrame alloc] initWithBuffer:_currentFlowInput presentationTimeStamp:HostTime(currentTime)];
-        VTFrameProcessorOpticalFlow *field = [[VTFrameProcessorOpticalFlow alloc] initWithForwardFlow:forward backwardFlow:backward];
-        VTOpticalFlowParameters *parameters = (source && next && field) ?
-            [[VTOpticalFlowParameters alloc] initWithSourceFrame:source nextFrame:next submissionMode:VTOpticalFlowParametersSubmissionModeRandom
-                                          destinationOpticalFlow:field] : nil;
-        NSError *error = nil;
-        BOOL flowed = parameters && [_flow processWithParameters:parameters error:&error];
-        dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
-        if (flowed) {
-            NSMutableArray *keep = [NSMutableArray array];
-            id<MTLTexture> forwardTexture = [self texture:forward plane:0 format:MTLPixelFormatRG16Float keep:keep];
-            id<MTLTexture> backwardTexture = [self texture:backward plane:0 format:MTLPixelFormatRG16Float keep:keep];
-            id<MTLCommandBuffer> commands = [_commands commandBuffer];
-            if (!_chosen || _chosen.width != width / 4 || _chosen.height != height / 4) {
-                MTLTextureDescriptor *small = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:width / 4 height:height / 4 mipmapped:NO];
-                small.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-                small.storageMode = MTLStorageModePrivate;
-                _quarterFirst = [_device newTextureWithDescriptor:small];
-                _quarterSecond = [_device newTextureWithDescriptor:small];
-                _quarterCrisp = [_device newTextureWithDescriptor:small];
-                _quarterRough = [_device newTextureWithDescriptor:small];
-                _apart = [_device newTextureWithDescriptor:small];
-                small.pixelFormat = MTLPixelFormatRGBA16Float;
-                _chosen = [_device newTextureWithDescriptor:small];
-                _settled = [_device newTextureWithDescriptor:small];
-                small.pixelFormat = MTLPixelFormatR8Unorm;
-                small.width = width;
-                small.height = height;
-                _crispLuma = [_device newTextureWithDescriptor:small];
-                small.pixelFormat = MTLPixelFormatRG8Unorm;
-                small.width = width / 2;
-                small.height = height / 2;
-                _crispChroma = [_device newTextureWithDescriptor:small];
-            }
-            id<MTLTexture> firstLuma = nil, secondLuma = nil;
-            BOOL drawn = forwardTexture && backwardTexture && _quarterFirst && _quarterSecond && _quarterCrisp && _quarterRough && _apart && _chosen && _settled && _crispLuma && _crispChroma;
-            for (size_t plane = 0; plane < 2 && drawn; plane++) {
-                MTLPixelFormat planeFormat = plane ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
-                id<MTLTexture> first = [self texture:previous plane:plane format:planeFormat keep:keep];
-                id<MTLTexture> second = [self texture:current plane:plane format:planeFormat keep:keep];
-                id<MTLTexture> target = [self texture:destination plane:plane format:planeFormat keep:keep];
-                drawn = first && second && target;
-                if (plane == 0) { firstLuma = first; secondLuma = second; }
-                if (drawn && plane == 0) {
-                    [self draw:_shrinkPipeline into:_quarterFirst from:@[first] value:0 commands:commands];
-                    [self draw:_shrinkPipeline into:_quarterSecond from:@[second] value:0 commands:commands];
-                    [self draw:_choosePipeline into:_chosen from:@[_quarterFirst, _quarterSecond, forwardTexture, backwardTexture]
-                         value:(float)width / (float)forwardTexture.width commands:commands];
-                    [self draw:_settlePipeline into:_settled from:@[_chosen] value:0 commands:commands];
-                }
-                if (drawn) {
-                    id<MTLTexture> crisp = plane ? _crispChroma : _crispLuma;
-                    [self draw:(plane ? _warpChromaPipeline : _warpLumaPipeline) into:crisp
-                          from:@[first, second, _settled, forwardTexture, backwardTexture, firstLuma, secondLuma]
-                         value:(float)width / (float)forwardTexture.width commands:commands];
-                    // The network's frame is video range; a full-range stream needs it stretched before the two are mixed.
-                    float range = (rough && format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? (plane ? 2 : 1) : 0;
-                    id<MTLTexture> roughPlane = rough ? [self texture:rough plane:plane format:planeFormat keep:keep] : nil;
-                    if (plane == 0) {
-                        [self draw:_shrinkPipeline into:_quarterCrisp from:@[crisp] value:0 commands:commands];
-                        if (roughPlane) [self draw:_shrinkPipeline into:_quarterRough from:@[roughPlane] value:0 commands:commands];
-                        [self draw:_differPipeline into:_apart from:@[_quarterCrisp, roughPlane ? _quarterRough : _quarterCrisp] value:range commands:commands];
-                    }
-                    [self draw:(plane ? _finishChromaPipeline : _finishLumaPipeline) into:target from:@[crisp, roughPlane ?: crisp, _settled, _apart]
-                         value:range commands:commands];
-                }
-            }
-            if (drawn) {
-                [commands commit];
-                [commands waitUntilCompleted];
-                CVBufferPropagateAttachments(current, destination);
-                done = commands.status == MTLCommandBufferStatusCompleted;
-            }
-        } else if (_failed++ == 0) {
-            fprintf(stderr, "smooth: optical flow failed: %s\n", error ? error.description.UTF8String : "frames rejected");
+// Moves the pair's pixels half way along the chosen motions into a new buffer, taking `rough` (the network's frame, or
+// NULL) where that breaks.
+- (CVPixelBufferRef)warpFrom:(CVPixelBufferRef)previous to:(CVPixelBufferRef)current forward:(CVPixelBufferRef)forward
+                    backward:(CVPixelBufferRef)backward rough:(CVPixelBufferRef)rough {
+    size_t width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current);
+    CVPixelBufferRef destination = [self warpBufferLike:current];
+    NSMutableArray *keep = [NSMutableArray array];
+    id<MTLTexture> forwardTexture = [self texture:forward plane:0 format:MTLPixelFormatRG16Float keep:keep];
+    id<MTLTexture> backwardTexture = [self texture:backward plane:0 format:MTLPixelFormatRG16Float keep:keep];
+    id<MTLTexture> firstLuma = nil, secondLuma = nil;
+    id<MTLCommandBuffer> commands = [_commands commandBuffer];
+    BOOL drawn = destination && forwardTexture && backwardTexture && [self sizeWarpTexturesWidth:width height:height];
+    float pixelsPerCell = forwardTexture ? (float)width / (float)forwardTexture.width : 0;
+    for (size_t plane = 0; plane < 2 && drawn; plane++) {
+        MTLPixelFormat planeFormat = plane ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
+        id<MTLTexture> first = [self texture:previous plane:plane format:planeFormat keep:keep];
+        id<MTLTexture> second = [self texture:current plane:plane format:planeFormat keep:keep];
+        id<MTLTexture> target = [self texture:destination plane:plane format:planeFormat keep:keep];
+        id<MTLTexture> roughPlane = rough ? [self texture:rough plane:plane format:planeFormat keep:keep] : nil;
+        id<MTLTexture> crisp = plane ? _crispChroma : _crispLuma;
+        // The network's frame is video range; a full-range stream needs it stretched before the two are mixed.
+        float range = (rough && CVPixelBufferGetPixelFormatType(current) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? (plane ? 2 : 1) : 0;
+        drawn = first && second && target;
+        if (!drawn) break;
+        if (plane == 0) {
+            firstLuma = first;
+            secondLuma = second;
+            [self draw:_shrinkPipeline into:_quarterFirst from:@[first] value:0 commands:commands];
+            [self draw:_shrinkPipeline into:_quarterSecond from:@[second] value:0 commands:commands];
+            [self draw:_choosePipeline into:_chosen from:@[_quarterFirst, _quarterSecond, forwardTexture, backwardTexture] value:pixelsPerCell commands:commands];
+            [self draw:_settlePipeline into:_settled from:@[_chosen] value:0 commands:commands];
         }
+        [self draw:(plane ? _warpChromaPipeline : _warpLumaPipeline) into:crisp
+              from:@[first, second, _settled, forwardTexture, backwardTexture, firstLuma, secondLuma] value:pixelsPerCell commands:commands];
+        if (plane == 0) {
+            [self draw:_shrinkPipeline into:_quarterCrisp from:@[crisp] value:0 commands:commands];
+            if (roughPlane) [self draw:_shrinkPipeline into:_quarterRough from:@[roughPlane] value:0 commands:commands];
+            [self draw:_differPipeline into:_apart from:@[_quarterCrisp, roughPlane ? _quarterRough : _quarterCrisp] value:range commands:commands];
+        }
+        [self draw:(plane ? _finishChromaPipeline : _finishLumaPipeline) into:target from:@[crisp, roughPlane ?: crisp, _settled, _apart]
+             value:range commands:commands];
+    }
+    if (drawn) {
+        [commands commit];
+        [commands waitUntilCompleted];
+        CVBufferPropagateAttachments(current, destination);
+        drawn = commands.status == MTLCommandBufferStatusCompleted;
+    }
+    if (!drawn) { CVPixelBufferRelease(destination); destination = NULL; }
+    return destination;
+}
+
+// The middle of a pair from the optical flow. `rough` receives the interpolation network's frame for the same pair,
+// made meanwhile on another thread from the small copies; the caller owns it and shows it if this returns NULL.
+- (CVPixelBufferRef)flowMiddleFrom:(CVPixelBufferRef)previous at:(double)previousTime to:(CVPixelBufferRef)current at:(double)currentTime
+                     smallPrevious:(CVPixelBufferRef)smallPrevious smallCurrent:(CVPixelBufferRef)smallCurrent rough:(CVPixelBufferRef *)roughOut {
+    __block CVPixelBufferRef rough = NULL;
+    dispatch_group_t network = dispatch_group_create();
+    if (smallPrevious && smallCurrent) dispatch_group_async(network, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        rough = [self interpolateFrom:smallPrevious at:previousTime to:smallCurrent at:currentTime];
+    });
+    CVPixelBufferRef middle = NULL;
+    BOOL alike = CVPixelBufferGetPixelFormatType(previous) == CVPixelBufferGetPixelFormatType(current)
+        && CVPixelBufferGetWidth(previous) == CVPixelBufferGetWidth(current) && CVPixelBufferGetHeight(previous) == CVPixelBufferGetHeight(current);
+    if (alike) {
+        CVPixelBufferRef forward = NULL, backward = NULL;
+        CVPixelBufferPoolCreatePixelBuffer(NULL, _flowFieldPool, &forward);
+        CVPixelBufferPoolCreatePixelBuffer(NULL, _flowFieldPool, &backward);
+        BOOL measured = [self measureFlowFrom:(smallPrevious ?: previous) at:previousTime to:(smallCurrent ?: current) at:currentTime
+                                      forward:forward backward:backward];
+        dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
+        if (measured) middle = [self warpFrom:previous to:current forward:forward backward:backward rough:rough];
+        CVPixelBufferRelease(forward);
+        CVPixelBufferRelease(backward);
     }
     dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
     if (roughOut) *roughOut = rough; else CVPixelBufferRelease(rough);
-    CVPixelBufferRelease(forward);
-    CVPixelBufferRelease(backward);
-    if (!done) { CVPixelBufferRelease(destination); destination = NULL; }
-    return destination;
+    return middle;
 }
 
 // Runs a few calls on blank frames so the first real ones are not slow, and returns the fastest warm call in seconds.
@@ -520,6 +553,38 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     return fastest;
 }
 
+- (void)startScaler {
+    if (![VTLowLatencySuperResolutionScalerConfiguration isSupported]) return;
+    NSArray<NSNumber *> *factors = [VTLowLatencySuperResolutionScalerConfiguration supportedScaleFactorsForFrameWidth:kProcessWidth frameHeight:kProcessHeight];
+    if (![factors containsObject:@1.5f]) return;
+    VTLowLatencySuperResolutionScalerConfiguration *config =
+        [[VTLowLatencySuperResolutionScalerConfiguration alloc] initWithFrameWidth:kProcessWidth frameHeight:kProcessHeight scaleFactor:1.5f];
+    VTFrameProcessor *scaler = [VTFrameProcessor new];
+    if (![scaler startSessionWithConfiguration:config error:nil]) return;
+    _scaler = scaler;
+    _scaledPool = NewPool(config.destinationPixelBufferAttributes, kProcessFormat, kProcessWidth * 3 / 2, kProcessHeight * 3 / 2);
+}
+
+// The same for the flow path; returns the fastest warm call in seconds.
+- (double)warmUpFlow {
+    CVPixelBufferRef blankA = NULL, blankB = NULL;
+    CVPixelBufferPoolCreatePixelBuffer(NULL, _smallPool, &blankA);
+    CVPixelBufferPoolCreatePixelBuffer(NULL, _smallPool, &blankB);
+    double fastest = 0;
+    for (int round = 0; round < 3 && blankA && blankB; round++) {
+        double begin = HostNow();
+        CVPixelBufferRelease([self flowMiddleFrom:blankA at:0 to:blankB at:1.0 / 30 smallPrevious:blankA smallCurrent:blankB rough:NULL]);
+        if (round > 0 && (fastest == 0 || HostNow() - begin < fastest)) fastest = HostNow() - begin;
+        CVPixelBufferRelease(_previousFlowInput);
+        _previousFlowInput = NULL;
+    }
+    CVPixelBufferRelease(_currentFlowInput);
+    _currentFlowInput = NULL;
+    CVPixelBufferRelease(blankA);
+    CVPixelBufferRelease(blankB);
+    return fastest;
+}
+
 - (void)prepare {
     if (_prepared) return;
     _prepared = YES;
@@ -527,20 +592,9 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     // Above 1280x720's pixels the interpolator switches to a slower network whose middle frames are closer to the real ones.
     if (supported) [self startInterpolatorWidth:kFullWidth height:kFullHeight];
     if (supported && !_processor) [self startInterpolatorWidth:kProcessWidth height:kProcessHeight];
-    if ([VTLowLatencySuperResolutionScalerConfiguration isSupported]) {
-        NSArray<NSNumber *> *factors = [VTLowLatencySuperResolutionScalerConfiguration supportedScaleFactorsForFrameWidth:kProcessWidth frameHeight:kProcessHeight];
-        if ([factors containsObject:@1.5f]) {
-            VTLowLatencySuperResolutionScalerConfiguration *config =
-                [[VTLowLatencySuperResolutionScalerConfiguration alloc] initWithFrameWidth:kProcessWidth frameHeight:kProcessHeight scaleFactor:1.5f];
-            VTFrameProcessor *scaler = [VTFrameProcessor new];
-            if ([scaler startSessionWithConfiguration:config error:nil]) {
-                _scaler = scaler;
-                _scaledPool = NewPool(config.destinationPixelBufferAttributes, kProcessWidth * 3 / 2, kProcessHeight * 3 / 2);
-            }
-        }
-    }
+    [self startScaler];
     VTPixelTransferSessionCreate(NULL, &_transfer);
-    _smallPool = NewPool(nil, kProcessWidth, kProcessHeight);
+    _smallPool = NewPool(nil, kProcessFormat, kProcessWidth, kProcessHeight);
 
     double call = [self warmUp];
     // A slower Mac (an M1 takes about 100 ms at 1080p) would miss nearly every middle frame, so it keeps 1280x720.
@@ -555,22 +609,8 @@ static CVPixelBufferPoolRef NewPlainPool(OSType format, size_t width, size_t hei
     // moved along the optical flow, and the network only fills in where that breaks.
     if (!_fullPool) [self startFlow];
     if (_flow) {
-        CVPixelBufferRef blankA = NULL, blankB = NULL;
-        CVPixelBufferPoolCreatePixelBuffer(NULL, _smallPool, &blankA);
-        CVPixelBufferPoolCreatePixelBuffer(NULL, _smallPool, &blankB);
-        double fastest = 0;
-        for (int round = 0; round < 3 && blankA && blankB; round++) {
-            double begin = HostNow();
-            CVPixelBufferRelease([self flowMiddleFrom:blankA at:0 to:blankB at:1.0 / 30 smallPrevious:blankA smallCurrent:blankB rough:NULL]);
-            if (round > 0 && (fastest == 0 || HostNow() - begin < fastest)) fastest = HostNow() - begin;
-            CVPixelBufferRelease(_previousFlowInput);
-            _previousFlowInput = NULL;
-        }
-        CVPixelBufferRelease(_currentFlowInput);
-        _currentFlowInput = NULL;
-        CVPixelBufferRelease(blankA);
-        CVPixelBufferRelease(blankB);
-        if (_debug) fprintf(stderr, "smooth: middle frames from optical flow, %.1f ms a call\n", fastest * 1000);
+        double flowCall = [self warmUpFlow];
+        if (_debug) fprintf(stderr, "smooth: middle frames from optical flow, %.1f ms a call\n", flowCall * 1000);
     }
     _failed = 0;
     _scaleSum = 0;
@@ -718,43 +758,9 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
 }
 
 - (void)startOutputIn:(NSView *)view {
-    static NSString *const shader = @"#include <metal_stdlib>\nusing namespace metal;\n"
-        "struct Out { float4 position [[position]]; float2 uv; };\n"
-        "vertex Out fullscreen(uint id [[vertex_id]]) {\n"
-        "    float2 p = float2((id << 1) & 2, id & 2);\n"
-        "    Out o; o.position = float4(p * 2.0 - 1.0, 0, 1); o.uv = float2(p.x, 1.0 - p.y); return o;\n"
-        "}\n"
-        "fragment float4 ycbcr(Out in [[stage_in]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]],\n"
-        "                      constant float &fullRange [[buffer(0)]]) {\n"
-        "    constexpr sampler s(address::clamp_to_edge, filter::linear);\n"
-        "    float y = luma.sample(s, in.uv).r;\n"
-        "    float2 c = chroma.sample(s, in.uv).rg - 0.5;\n"
-        "    if (fullRange < 0.5) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n"
-        "    return float4(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x, 1.0);\n"
-        "}\n"
-        // Contrast-adaptive sharpening (after AMD CAS): flat and already-contrasty pixels get less, so edges do not ring.
-        "fragment float4 sharpen(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float &strength [[buffer(0)]]) {\n"
-        "    uint2 p = uint2(in.position.xy), last = uint2(image.get_width() - 1, image.get_height() - 1);\n"
-        "    float3 center = image.read(p).rgb;\n"
-        "    if (strength <= 0.0) return float4(center, 1.0);\n"
-        "    float3 up = image.read(uint2(p.x, p.y > 0 ? p.y - 1 : 0)).rgb, down = image.read(uint2(p.x, min(p.y + 1, last.y))).rgb;\n"
-        "    float3 left = image.read(uint2(p.x > 0 ? p.x - 1 : 0, p.y)).rgb, right = image.read(uint2(min(p.x + 1, last.x), p.y)).rgb;\n"
-        "    float3 low = min(center, min(min(up, down), min(left, right)));\n"
-        "    float3 high = max(center, max(max(up, down), max(left, right)));\n"
-        "    float3 amount = sqrt(saturate(min(low, 1.0 - high) / max(high, 1e-4)));\n"
-        "    float3 weight = amount * (-1.0 / mix(8.0, 5.0, strength));\n"
-        "    return float4(saturate(((up + down + left + right) * weight + center) / (1.0 + 4.0 * weight)), 1.0);\n"
-        "}\n";
-    NSError *error = nil;
-    id<MTLLibrary> library = [_device newLibraryWithSource:shader options:nil error:&error];
-    MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
-    descriptor.vertexFunction = [library newFunctionWithName:@"fullscreen"];
-    descriptor.fragmentFunction = [library newFunctionWithName:@"ycbcr"];
-    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    _presentPipeline = library ? [_device newRenderPipelineStateWithDescriptor:descriptor error:&error] : nil;
-    if (!_presentPipeline) { fprintf(stderr, "smooth: cannot set up the output: %s\n", error.localizedDescription.UTF8String); return; }
-    descriptor.fragmentFunction = [library newFunctionWithName:@"sharpen"];
-    _sharpenPipeline = [_device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    _presentPipeline = [self pipeline:@"ycbcr" format:MTLPixelFormatBGRA8Unorm];
+    if (!_presentPipeline) return;
+    _sharpenPipeline = [self pipeline:@"sharpen" format:MTLPixelFormatBGRA8Unorm];
     if (!_sharpenPipeline) _upscale = NO;
 
     CAMetalLayer *layer = [CAMetalLayer layer];
@@ -1003,16 +1009,53 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     double target = MAX(_lastTarget + _period, [self refreshAtOrAfter:HostNow() + kCommitLead]);
     [self show:_restNative target:target];
     _lastTarget = target;
-    CVPixelBufferRelease(_previousFrame);
-    _previousFrame = _restFrame;
-    _previousTime = _restTime;
-    CVPixelBufferRelease(_previousNative);
-    _previousNative = (_dumpDirectory || _flow) ? CVPixelBufferRetain(_restNative) : NULL;
-    CVPixelBufferRelease(_previousFlowInput);
-    _previousFlowInput = NULL;
+    [self rememberInput:_restFrame native:_restNative flowInput:NULL at:_restTime];
+    CVPixelBufferRelease(_restFrame);
     _restFrame = NULL;
     CVPixelBufferRelease(_restNative);
     _restNative = NULL;
+}
+
+// Keeps what the next pair needs of the frame just shown; `flowInput`, if any, is taken over.
+- (void)rememberInput:(CVPixelBufferRef)input native:(CVPixelBufferRef)native flowInput:(CVPixelBufferRef)flowInput at:(double)time {
+    CVPixelBufferRetain(input);
+    CVPixelBufferRelease(_previousFrame);
+    _previousFrame = input;
+    _previousTime = time;
+    CVPixelBufferRef kept = (_dumpDirectory || _flow) ? CVPixelBufferRetain(native) : NULL;
+    CVPixelBufferRelease(_previousNative);
+    _previousNative = kept;
+    CVPixelBufferRelease(_previousFlowInput);
+    _previousFlowInput = flowInput;
+}
+
+- (BOOL)wantsDump {
+    return _dumpDirectory && _lastMean > 6.0 && _dumpCount < 15 && _dumpCandidates++ % 10 == 0;
+}
+
+// The middle frame between the previous frame and this one, ready to show, or NULL.
+- (CVPixelBufferRef)middleTo:(CVPixelBufferRef)native input:(CVPixelBufferRef)input received:(double)received {
+    double begin = HostNow();
+    CVPixelBufferRef middle = NULL, rough = NULL;
+    if (_flow && _previousNative) {
+        middle = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received smallPrevious:_previousFrame smallCurrent:input rough:&rough];
+        if (middle) { CVPixelBufferRelease(rough); rough = NULL; }
+    } else {
+        rough = [self interpolateFrom:_previousFrame at:_previousTime to:input at:received];
+    }
+    _interpSum += HostNow() - begin;
+    if (!middle && !rough) return NULL;
+    _interpolated++;
+    if (middle) {
+        if ([self wantsDump]) [self dumpPrevious:_previousNative middle:middle current:native nativePrevious:NULL nativeCurrent:NULL];
+        return middle;
+    }
+    // The network's frame alone: brought up to the stream's size if it was made at 1280x720.
+    if ([self wantsDump]) [self dumpPrevious:_previousFrame middle:rough current:input nativePrevious:_previousNative nativeCurrent:native];
+    BOOL large = CVPixelBufferGetWidth(native) == (size_t)kProcessWidth * 3 / 2 && CVPixelBufferGetHeight(native) == (size_t)kProcessHeight * 3 / 2;
+    middle = [self finished:rough large:large];
+    CVPixelBufferRelease(rough);
+    return middle;
 }
 
 - (void)handle:(CVPixelBufferRef)native small:(CVPixelBufferRef)small input:(CVPixelBufferRef)input received:(double)received {
@@ -1041,32 +1084,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         double step = MAX(1.0, round(_sourceInterval / 2 / period)) * period;
 
         CVPixelBufferRef middleOut = NULL;
-        if (_previousFrame && gap > 1.5 * step && gap < 0.100 && !_sceneCut) {
-            double begin = HostNow();
-            CVPixelBufferRef middle = NULL;
-            if (_flow && _previousNative) {
-                middleOut = [self flowMiddleFrom:_previousNative at:_previousTime to:native at:received smallPrevious:_previousFrame smallCurrent:input rough:&middle];
-                if (middleOut) { CVPixelBufferRelease(middle); middle = NULL; }
-            } else {
-                middle = [self interpolateFrom:_previousFrame at:_previousTime to:input at:received];
-            }
-            _interpSum += HostNow() - begin;
-            if (middleOut) {
-                _interpolated++;
-                if (_dumpDirectory && _lastMean > 6.0 && _dumpCount < 15 && _dumpCandidates++ % 10 == 0) {
-                    [self dumpPrevious:_previousNative middle:middleOut current:native nativePrevious:NULL nativeCurrent:NULL];
-                }
-            }
-            if (middle && _dumpDirectory && _lastMean > 6.0 && _dumpCount < 15 && _dumpCandidates++ % 10 == 0) {
-                [self dumpPrevious:_previousFrame middle:middle current:input nativePrevious:_previousNative nativeCurrent:native];
-            }
-            if (middle) {
-                _interpolated++;
-                BOOL large = CVPixelBufferGetWidth(native) == (size_t)kProcessWidth * 3 / 2 && CVPixelBufferGetHeight(native) == (size_t)kProcessHeight * 3 / 2;
-                middleOut = [self finished:middle large:large];
-                CVPixelBufferRelease(middle);
-            }
-        }
+        if (_previousFrame && gap > 1.5 * step && gap < 0.100 && !_sceneCut) middleOut = [self middleTo:native input:input received:received];
 
         double afterPrevious = _lastTarget + step;
         double earliest = [self refreshAtOrAfter:HostNow() + kCommitLead];
@@ -1088,18 +1106,15 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         _lastTarget = first;
         _delaySum += first - received;
         _delayCount++;
-        CVPixelBufferRelease(_previousFrame);
-        _previousFrame = CVPixelBufferRetain(input);
-        _previousTime = received;
-        CVPixelBufferRelease(_previousNative);
-        _previousNative = (_dumpDirectory || _flow) ? CVPixelBufferRetain(native) : NULL;
-        CVPixelBufferRelease(_previousFlowInput);
-        _previousFlowInput = _currentFlowInput;
+        [self rememberInput:input native:native flowInput:_currentFlowInput at:received];
         _currentFlowInput = NULL;
     }
+    if (received - _statsStart >= 2.0) [self report:received];
+}
 
+// Prints (with SMOOTH_DEBUG) and resets the counters of the last two seconds.
+- (void)report:(double)received {
     double elapsed = received - _statsStart;
-    if (elapsed < 2.0) return;
     if (_debug) {
         int shown, missed, dropped, shifts, resynced, glass[4];
         double present;
