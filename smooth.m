@@ -314,7 +314,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     _upscale = !getenv("SMOOTH_UPSCALE") || atoi(getenv("SMOOTH_UPSCALE")) != 0;
     _sharpen = getenv("SMOOTH_SHARPEN") ? fminf(fmaxf(atof(getenv("SMOOTH_SHARPEN")), 0), 1) : 0.7f;
     // At 1 the grain spans 25 of 255 levels peak to peak in the midtones.
-    _grain = getenv("SMOOTH_GRAIN") ? fminf(fmaxf(atof(getenv("SMOOTH_GRAIN")), 0), 1) * 0.1f : 0;
+    _grain = (getenv("SMOOTH_GRAIN") ? fminf(fmaxf(atof(getenv("SMOOTH_GRAIN")), 0), 1) : 0.3f) * 0.1f;
     if (getenv("SMOOTH_DUMP")) {
         _dumpDirectory = @(getenv("SMOOTH_DUMP"));
         _dumpQueue = dispatch_queue_create("smooth.dump", DISPATCH_QUEUE_SERIAL);

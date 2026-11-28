@@ -64,7 +64,8 @@ in `dist/`.
    synced to the display refresh. Unsynced, a full-screen picture changed mid-scan and tore along a
    fixed line during camera moves. Every frame, real or generated, is upscaled to the window's pixels
    with MetalFX spatial scaling and then given contrast-adaptive sharpening; Core Animation's
-   bilinear stretch of the 1080p frame looked soft. The upscale stops at 2x: on a 3008x1692
+   bilinear stretch of the 1080p frame looked soft. Light film grain goes on last, the same on real and
+   generated frames, so their difference in fine detail is harder to see. The upscale stops at 2x: on a 3008x1692
    ("looks like") 4K monitor the full 6016-pixel backing took 10–14 ms of GPU time a frame next to the
    interpolator, against about 5 ms at 2x, and looked the same.
 
@@ -80,7 +81,7 @@ downloaded app.
 | `SMOOTH_OFF=1` | Run as plain chiaki-ng |
 | `SMOOTH_UPSCALE=0` | Let Core Animation stretch the frame instead of MetalFX upscaling and sharpening |
 | `SMOOTH_SHARPEN=<0–1>` | Sharpening strength after the MetalFX upscale. Default 0.7; 0 turns it off |
-| `SMOOTH_GRAIN=<0–1>` | Add film grain to every presented frame, a new pattern each frame. Fine noise reads as texture and hides both the smoothness of the compressed stream and the difference in detail between real and generated frames. Off by default; 0.3 is about 2 luma levels rms |
+| `SMOOTH_GRAIN=<0–1>` | Strength of the film grain added to every presented frame, a new pattern each frame. Fine noise reads as texture and hides both the smoothness of the compressed stream and the difference in detail between real and generated frames. Default 0.3, about 2 luma levels rms; 0 turns it off |
 | `SMOOTH_DEBUG=1` | Print frame rates, timings and delay every two seconds, and how many refreshes after its target each frame reached the screen (a steady offset is compositor latency; `shifts` counts changes, which show as judder; `resynced` counts the presents left out to get back in step after half a second of frames a refresh late) |
 | `SMOOTH_DIFF=1` | Print how each decoded frame was classified, with its arrival time and the values the decision used |
 | `SMOOTH_DUMP=<dir>` | Save up to 15 raw NV12 triples (previous real frame, middle, next real frame) during fast motion, for offline comparison. If the middle was made by the 720p network alone, the triple is 720p and the two real frames are also saved at the stream's size (`na`, `nb`) |
