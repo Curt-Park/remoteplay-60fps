@@ -12,9 +12,9 @@ static const NSInteger kFullWidth = 1920, kFullHeight = 1080;
 // Warm-up calls run back to back, which an M2 Pro does in 14 ms against 20 ms at one call per frame.
 static const double kFullCallLimit = 0.025;
 static const OSType kProcessFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-static const double kCommitLead = 0.013;
 static const double kRepeatRatio = 0.3;
 static const NSInteger kFlowWidth = 480, kFlowHeight = 270;
+static const double kLeadMargin = 0.0025;
 
 static double HostNow(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
 static CMTime HostTime(double seconds) { return CMTimeMakeWithSeconds(seconds, 1000000000); }
@@ -343,6 +343,8 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     BOOL _resync;
     int _glass[4];
     double _slotVsync, _period;
+    // How long before a refresh a frame has to be committed to make it: its GPU work, measured, plus a margin.
+    double _lead;
     BOOL _slotFilled;
 
     CVPixelBufferRef _previousFrame, _previousNative;
@@ -374,6 +376,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     _pending = [NSMutableArray array];
     _period = 1.0 / 60.0;
     _sourceInterval = 1.0 / 30.0;
+    _lead = 0.013;
     _debug = getenv("SMOOTH_DEBUG") != NULL;
     _debugDiff = getenv("SMOOTH_DIFF") != NULL;
     _upscale = !getenv("SMOOTH_UPSCALE") || atoi(getenv("SMOOTH_UPSCALE")) != 0;
@@ -993,7 +996,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             while (_pending.count > 6) { [_pending removeObjectAtIndex:0]; _missed++; }
             return;
         }
-        BOOL inTime = !_slotFilled && target > _slotVsync - _period / 2 && _slotVsync - HostNow() > kCommitLead - 0.001;
+        BOOL inTime = !_slotFilled && target > _slotVsync - _period / 2 && _slotVsync - HostNow() > _lead - 0.001;
         if (!inTime) {
             if (_pending.count == 0) [_pending addObject:@[(__bridge id)buffer, @(_slotVsync + _period), @(middle)]];
             else _missed++;
@@ -1169,6 +1172,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
                 values:simd_make_float4(plainRange, 0, 0, 0) commands:commands];
         }
         [commands presentDrawable:drawable];
+        double committed = HostNow();
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             (void)item;
             CFRelease(luma);
@@ -1176,7 +1180,13 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             if (plainLuma) CFRelease(plainLuma);
             if (plainChroma) CFRelease(plainChroma);
             double took = done.GPUEndTime - done.GPUStartTime;
-            @synchronized (self->_pending) { self->_presentSum += took; self->_presentCount++; }
+            // Rises at once with the slowest frame and comes down slowly; a middle frame's warp runs ahead of its present.
+            double needed = MIN(0.020, MAX(0.005, done.GPUEndTime - committed + kLeadMargin));
+            @synchronized (self->_pending) {
+                self->_presentSum += took;
+                self->_presentCount++;
+                self->_lead = needed > self->_lead ? needed : self->_lead + 0.02 * (needed - self->_lead);
+            }
         }];
         [commands commit];
     }
@@ -1188,9 +1198,15 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     return grid + ceil((time - grid) / period - 1e-6) * period;
 }
 
+- (double)earliestRefresh {
+    double lead;
+    @synchronized (_pending) { lead = _lead; }
+    return [self refreshAtOrAfter:HostNow() + lead];
+}
+
 - (void)showRest {
     if (!_restFrame) return;
-    double target = MAX(_lastTarget + _period, [self refreshAtOrAfter:HostNow() + kCommitLead]);
+    double target = MAX(_lastTarget + _period, [self earliestRefresh]);
     [self show:_restNative target:target middle:NO];
     _lastTarget = target;
     [self rememberInput:_restFrame native:_restNative flowInput:NULL at:_restTime];
@@ -1271,7 +1287,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         if (_previousFrame && gap > 1.5 * step && gap < 0.100 && !_sceneCut) middleOut = [self middleTo:native input:input received:received];
 
         double afterPrevious = _lastTarget + step;
-        double earliest = [self refreshAtOrAfter:HostNow() + kCommitLead];
+        double earliest = [self earliestRefresh];
         if (afterPrevious > earliest + 2 * step + period / 2) afterPrevious = earliest;
         // The earliest refresh the frame can make: a fixed slot after arrival held it back and added holds near a boundary.
         double first = MAX(afterPrevious, earliest);
@@ -1286,7 +1302,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             CVPixelBufferRelease(middleOut);
             first += step;
         }
-        first = MAX(first, [self refreshAtOrAfter:HostNow() + kCommitLead]);
+        first = MAX(first, [self earliestRefresh]);
         [self show:native target:first middle:NO];
         _lastTarget = first;
         _delaySum += first - received;
@@ -1302,7 +1318,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     double elapsed = received - _statsStart;
     if (_debug) {
         int shown, missed, dropped, shifts, resynced, glass[4];
-        double present;
+        double present, lead;
         @synchronized (_pending) {
             shown = _shown;
             missed = _missed;
@@ -1312,15 +1328,16 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             memcpy(glass, _glass, sizeof(glass));
             memset(_glass, 0, sizeof(_glass));
             present = _presentCount ? _presentSum / _presentCount : 0;
+            lead = _lead;
             _shown = _missed = _dropped = _shifts = _resynced = _presentCount = 0;
             _presentSum = 0;
         }
         fprintf(stderr, "smooth: in %.1f fps (unique %.1f) | out %.1f fps | held %d, skipped %d, missed %d, cuts %d | "
                 "on glass +0/+1/+2/+3 %d/%d/%d/%d, shifts %d, dropped %d, resynced %d | "
-                "interp %.1f ms, upscale %.1f ms, present %.1f ms GPU | delay %.1f ms\n",
+                "interp %.1f ms, upscale %.1f ms, present %.1f ms GPU, lead %.1f ms | delay %.1f ms\n",
                 _received / elapsed, _unique / elapsed, shown / elapsed, _holds, _skipped, missed, _cuts,
                 glass[0], glass[1], glass[2], glass[3], shifts, dropped, resynced,
-                _interpolated ? _interpSum / _interpolated * 1000 : 0, _scaled ? _scaleSum / _scaled * 1000 : 0, present * 1000,
+                _interpolated ? _interpSum / _interpolated * 1000 : 0, _scaled ? _scaleSum / _scaled * 1000 : 0, present * 1000, lead * 1000,
                 _delayCount ? _delaySum / _delayCount * 1000 : 0);
     } else {
         @synchronized (_pending) { _shown = _missed = _dropped = _shifts = _resynced = _presentCount = 0; _presentSum = 0; memset(_glass, 0, sizeof(_glass)); }
