@@ -276,13 +276,18 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "            if (error < bestError) { bestError = error; motion = options[i]; }\n"
     "        }\n"
     "    }\n"
+    // The stream's outermost pixels are a dark rim, not scene: it stays where it is, and is not carried inward.
+    "    float2 rim = 2.0 / float2(firstLuma.get_width(), firstLuma.get_height());\n"
+    "    if (any(in.uv < rim) || any(in.uv > 1.0 - rim)) motion = float2(0.0);\n"
     "    float2 fromFirst = in.uv - 0.5 * motion, fromSecond = in.uv + 0.5 * motion;\n"
     // A source whose own flow disagrees with the motion is hidden or new in that frame, so the other one counts more.
     "    float2 firstError = (forward.sample(smooth, fromFirst).rg * cell - motion) / cell * pixelsPerCell;\n"
     "    float2 secondError = (-backward.sample(smooth, fromSecond).rg * cell - motion) / cell * pixelsPerCell;\n"
     "    float firstWeight = 1.0 / (1.0 + 0.1 * dot(firstError, firstError)), secondWeight = 1.0 / (1.0 + 0.1 * dot(secondError, secondError));\n"
-    "    if (any(fromFirst < 0.0) || any(fromFirst > 1.0)) firstWeight *= 0.001;\n"
-    "    if (any(fromSecond < 0.0) || any(fromSecond > 1.0)) secondWeight *= 0.001;\n"
+    "    if (any(motion != float2(0.0))) {\n"
+    "        if (any(fromFirst < rim) || any(fromFirst > 1.0 - rim)) firstWeight *= 0.001;\n"
+    "        if (any(fromSecond < rim) || any(fromSecond > 1.0 - rim)) secondWeight *= 0.001;\n"
+    "    }\n"
     "    return (firstWeight * first.sample(smooth, fromFirst) + secondWeight * second.sample(smooth, fromSecond)) / (firstWeight + secondWeight);\n"
     "}\n";
 
