@@ -1273,7 +1273,8 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         double afterPrevious = _lastTarget + step;
         double earliest = [self refreshAtOrAfter:HostNow() + kCommitLead];
         if (afterPrevious > earliest + 2 * step + period / 2) afterPrevious = earliest;
-        double first = MAX(MAX(afterPrevious, earliest), [self refreshAtOrAfter:received] + 2 * step);
+        // The earliest refresh the frame can make: a fixed slot after arrival held it back and added holds near a boundary.
+        double first = MAX(afterPrevious, earliest);
         if (middleOut && first - received > 3 * step + period / 2) {
             CVPixelBufferRelease(middleOut);
             middleOut = NULL;

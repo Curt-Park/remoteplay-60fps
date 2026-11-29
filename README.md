@@ -17,7 +17,8 @@ at 60 fps.
 
 - Remote Play streams 1080p at most, and this project uses its SDR stream. The picture is upscaled and
   cleaned up, but it is still a compressed 1080p stream: for more than that you need a capture card.
-- Generated frames add about 55–70 ms of delay, and can show artifacts around fast-moving outlines.
+- Generated frames cost delay: a frame is on screen about 75 ms after it is decoded (M1 Mac mini, 60 Hz
+  display). They can also show artifacts around fast-moving outlines.
 - A menu or a near-still picture gets no generated frames; neither does a scene cut.
 
 ## Install
