@@ -64,7 +64,7 @@ Set them before `./run.sh`, or before `/Applications/remoteplay-60fps.app/Conten
 | `SMOOTH_SHARPEN=<0–1>` | Sharpening strength, default 0.7 |
 | `SMOOTH_GRAIN=<0–1>` | Film grain strength, default 0.3 |
 | `SMOOTH_DEBAND=0` | Leave the bands in dark gradients |
-| `SMOOTH_COMPARE=1` | Show two pictures stacked: this project's on top, the decoded 30 fps stream untouched below |
+| `SMOOTH_COMPARE=1` | Show two captioned pictures stacked: this project's on top, the decoded 30 fps stream untouched below. `SMOOTH_COMPARE="top caption\|bottom caption"` sets the captions |
 | `SMOOTH_DEBUG=1` | Print settings at start-up, then frame rates, timings and delay every two seconds |
 | `SMOOTH_DIFF=1` | Print how each decoded frame was classified |
 | `SMOOTH_DUMP=<dir>` | Save raw frame triples during fast motion |

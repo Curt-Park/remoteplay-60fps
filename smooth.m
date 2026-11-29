@@ -322,6 +322,8 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     id<MTLTexture> _converted, _upscaled, _sharpened;
     BOOL _upscale, _deband, _compare;
     CVPixelBufferRef _compareReal;
+    NSArray<NSString *> *_compareNames;
+    NSArray<CATextLayer *> *_compareLabels;
     float _sharpen, _grain, _grainSeed;
     size_t _viewPixelWidth, _viewPixelHeight;
     double _presentSum;
@@ -374,7 +376,10 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     // At 1 the grain spans 25 of 255 levels peak to peak in the midtones.
     _grain = (getenv("SMOOTH_GRAIN") ? fminf(fmaxf(atof(getenv("SMOOTH_GRAIN")), 0), 1) : 0.3f) * 0.1f;
     _deband = !getenv("SMOOTH_DEBAND") || atoi(getenv("SMOOTH_DEBAND")) != 0;
-    _compare = getenv("SMOOTH_COMPARE") && atoi(getenv("SMOOTH_COMPARE")) != 0;
+    // SMOOTH_COMPARE=1, or "top label|bottom label" to choose the captions.
+    NSArray<NSString *> *names = getenv("SMOOTH_COMPARE") ? [@(getenv("SMOOTH_COMPARE")) componentsSeparatedByString:@"|"] : nil;
+    _compare = names.count == 2 || [names.firstObject intValue] != 0;
+    _compareNames = names.count == 2 ? names : @[@"remoteplay-60fps", @"Original Remote Play (same machine)"];
     if (getenv("SMOOTH_DUMP")) {
         _dumpDirectory = @(getenv("SMOOTH_DUMP"));
         _dumpQueue = dispatch_queue_create("smooth.dump", DISPATCH_QUEUE_SERIAL);
@@ -849,6 +854,20 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
 - (void)updateOutputSize {
     CGFloat scale = _child.backingScaleFactor;
     NSSize size = _child.contentView.bounds.size;
+    // Captions sit in the top left corner of each 16:9 picture of the comparison view.
+    CGFloat pairWidth = MIN(size.width, size.height * 8.0 / 9.0), pairHeight = pairWidth * 9.0 / 8.0;
+    CGFloat textSize = MAX(11.0, pairHeight * 0.02);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSUInteger index = 0; index < _compareLabels.count; index++) {
+        CATextLayer *label = _compareLabels[index];
+        label.fontSize = textSize;
+        label.contentsScale = scale;
+        CGSize fit = [label preferredFrameSize];
+        label.frame = CGRectMake((size.width - pairWidth) / 2 + textSize * 0.6,
+                                 (size.height + pairHeight) / 2 - index * pairHeight / 2 - textSize * 0.6 - fit.height, fit.width, fit.height);
+    }
+    [CATransaction commit];
     @synchronized (_presentLock) {
         _viewPixelWidth = (size_t)lround(size.width * scale);
         _viewPixelHeight = (size_t)lround(size.height * scale) / (_compare ? 2 : 1);
@@ -880,6 +899,20 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     layer.drawableSize = CGSizeMake(kProcessWidth * 3 / 2, kProcessHeight * 3 / 2);
     [view.layer addSublayer:layer];
     @synchronized (_presentLock) { _layer = layer; }
+    if (_compare) {
+        NSMutableArray<CATextLayer *> *labels = [NSMutableArray array];
+        for (NSString *name in _compareNames) {
+            CATextLayer *label = [CATextLayer layer];
+            label.string = [NSString stringWithFormat:@" %@ ", name];
+            label.font = (__bridge CFTypeRef)[NSFont boldSystemFontOfSize:12];
+            label.foregroundColor = CGColorGetConstantColor(kCGColorWhite);
+            label.backgroundColor = [NSColor colorWithWhite:0 alpha:0.55].CGColor;
+            label.cornerRadius = 4;
+            [view.layer addSublayer:label];
+            [labels addObject:label];
+        }
+        _compareLabels = labels;
+    }
 
     CADisplayLink *link = [view displayLinkWithTarget:self selector:@selector(refresh:)];
     NSThread *thread = [[NSThread alloc] initWithBlock:^{
