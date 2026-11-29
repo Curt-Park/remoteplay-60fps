@@ -299,11 +299,12 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "                      texture2d<float> chosen [[texture(2)]], texture2d<float> forward [[texture(3)]],\n"
     "                      texture2d<float> backward [[texture(4)]], texture2d<float> firstLuma [[texture(5)]],\n"
     "                      texture2d<float> secondLuma [[texture(6)]], constant float &pixelsPerCell [[buffer(0)]]) {\n"
-    "    float2 toPixels = pixelsPerCell * float2(forward.get_width(), forward.get_height());\n"
     "    float2 rim = 2.0 / float2(firstLuma.get_width(), firstLuma.get_height());\n"
     "    if (any(in.uv < rim) || any(in.uv > 1.0 - rim)) return second.sample(smooth, in.uv);\n"
-    "    float2 motion = pick(chosen, firstLuma, secondLuma, in.uv, toPixels);\n"
-    "    motion = pick(chosen, firstLuma, secondLuma, in.uv - motion, toPixels);\n"
+    // Read blended, not picked per pixel as the warp does: with no network picture to cover them, the picks left
+    // hard fragments along moving outlines, and the blend leaves a soft stretch instead.
+    "    float2 motion = chosen.sample(smooth, in.uv).rg;\n"
+    "    for (int round = 0; round < 3; round++) motion = chosen.sample(smooth, in.uv - motion).rg;\n"
     "    return second.sample(smooth, clamp(in.uv - 0.5 * motion, rim, 1.0 - rim));\n"
     "}\n";
 
@@ -364,6 +365,9 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     double _lead;
     // The slowest recent generated frame, from arrival to ready, coming down slowly.
     double _makeTime;
+    // The least time to spare before its refresh among the last real frames shown in predicting, and how many they are.
+    double _spare;
+    int _spareCount;
     BOOL _slotFilled;
 
     CVPixelBufferRef _previousFrame, _previousNative;
@@ -1299,10 +1303,20 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     if (paired) earliest = MAX(earliest, [self refreshAtOrAfter:received + _makeTime + lead] - step);
     if (afterPrevious > earliest + 2 * step + period / 2) afterPrevious = earliest;
     double target = MAX(afterPrevious, earliest);
-    if (_lastTarget > 0 && gap < 0.100 && target > afterPrevious + period / 2) _holds += (int)llround((target - afterPrevious) / step);
+    BOOL held = target > afterPrevious + period / 2;
+    if (held && _lastTarget > 0 && gap < 0.100) _holds += (int)llround((target - afterPrevious) / step);
     [self show:native target:target middle:NO];
     _delaySum += target - received;
     _delayCount++;
+    // Late frames push the schedule back a refresh at a time. Once two seconds of frames would all have made the
+    // refresh before theirs with 3 ms over, one predicted frame is left out and the schedule moves up by it.
+    double needed = MAX(HostNow() + lead, received + _makeTime + lead - step);
+    _spare = (paired && !held && _spareCount > 0) ? MIN(_spare, afterPrevious - needed) : afterPrevious - needed;
+    _spareCount = (paired && !held) ? _spareCount + 1 : 0;
+    if (_spareCount >= 60) {
+        if (_spare > step + 0.003) { paired = NO; _skipped++; }
+        _spareCount = 0;
+    }
     CVPixelBufferRef ahead = paired ? [self middleTo:native input:input received:received] : NULL;
     double took = HostNow() - received;
     if (ahead) _makeTime = MIN(0.030, took > _makeTime ? took : _makeTime + 0.02 * (took - _makeTime));
