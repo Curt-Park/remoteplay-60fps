@@ -60,8 +60,8 @@ git submodule update --init --recursive
    one for a refresh to fit between them (menus, near-still pictures).
 5. **Schedule** the middle frame and the untouched real frame on consecutive display refreshes.
 6. **Present** through a Metal layer in a child window over chiaki-ng, synced to the display refresh.
-   Dark gradients, which the stream delivers as bands one level apart, are smoothed first. Every frame is
-   then upscaled with MetalFX (at most 2x), sharpened, stretched the rest of the way to the
+   Dark gradients, which the stream delivers as bands one level apart, are smoothed first, and the
+   half-resolution colour is brought to full size along the edges in brightness. Every frame is then upscaled with MetalFX (at most 2x), sharpened, stretched the rest of the way to the
    window's pixels with a bicubic filter, and given
    light film grain, which makes the difference in fine detail between real and generated frames
    harder to see. If frames start reaching the screen a refresh late, one present is left out to get
