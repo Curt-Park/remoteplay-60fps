@@ -118,21 +118,25 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "    float3 weight = amount * (-1.0 / mix(8.0, 5.0, strength));\n"
     "    return float4(grain(saturate(((up + down + left + right) * weight + center) / (1.0 + 4.0 * weight)), in.position.xy, values), 1.0);\n"
     "}\n"
-    // The last stretch from MetalFX's 2x to a larger window: Catmull-Rom over 4x4 texels, taken as nine bilinear taps.
-    // Core Animation's bilinear stretch of the drawable blurred the picture MetalFX and the sharpening had just made.
-    "fragment float4 enlarge(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float4 &values [[buffer(0)]]) {\n"
+    // Catmull-Rom over 4x4 texels, taken as nine bilinear taps.
+    "static float4 cubic(texture2d<float> image, float2 uv) {\n"
     "    float2 size = float2(image.get_width(), image.get_height());\n"
-    "    float2 place = in.uv * size, center = floor(place - 0.5) + 0.5, f = place - center;\n"
+    "    float2 place = uv * size, center = floor(place - 0.5) + 0.5, f = place - center;\n"
     "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
     "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);\n"
     "    float2 w12 = w1 + w2, t0 = (center - 1.0) / size, t12 = (center + w2 / w12) / size, t3 = (center + 2.0) / size;\n"
-    "    float3 color = (image.sample(smooth, float2(t0.x, t0.y)).rgb * w0.x + image.sample(smooth, float2(t12.x, t0.y)).rgb * w12.x\n"
-    "                    + image.sample(smooth, float2(t3.x, t0.y)).rgb * w3.x) * w0.y\n"
-    "                 + (image.sample(smooth, float2(t0.x, t12.y)).rgb * w0.x + image.sample(smooth, float2(t12.x, t12.y)).rgb * w12.x\n"
-    "                    + image.sample(smooth, float2(t3.x, t12.y)).rgb * w3.x) * w12.y\n"
-    "                 + (image.sample(smooth, float2(t0.x, t3.y)).rgb * w0.x + image.sample(smooth, float2(t12.x, t3.y)).rgb * w12.x\n"
-    "                    + image.sample(smooth, float2(t3.x, t3.y)).rgb * w3.x) * w3.y;\n"
-    "    return float4(grain(saturate(color), in.position.xy, values), 1.0);\n"
+    "    float4 color = (image.sample(smooth, float2(t0.x, t0.y)) * w0.x + image.sample(smooth, float2(t12.x, t0.y)) * w12.x\n"
+    "                    + image.sample(smooth, float2(t3.x, t0.y)) * w3.x) * w0.y\n"
+    "                 + (image.sample(smooth, float2(t0.x, t12.y)) * w0.x + image.sample(smooth, float2(t12.x, t12.y)) * w12.x\n"
+    "                    + image.sample(smooth, float2(t3.x, t12.y)) * w3.x) * w12.y\n"
+    "                 + (image.sample(smooth, float2(t0.x, t3.y)) * w0.x + image.sample(smooth, float2(t12.x, t3.y)) * w12.x\n"
+    "                    + image.sample(smooth, float2(t3.x, t3.y)) * w3.x) * w3.y;\n"
+    "    return saturate(color);\n"
+    "}\n"
+    // The last stretch from MetalFX's 2x to a larger window. Core Animation's bilinear stretch of the drawable blurred
+    // the picture MetalFX and the sharpening had just made.
+    "fragment float4 enlarge(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float4 &values [[buffer(0)]]) {\n"
+    "    return float4(grain(cubic(image, in.uv).rgb, in.position.xy, values), 1.0);\n"
     "}\n"
     // --- Middle frames from optical flow.
     // A quarter-size copy: four bilinear taps average each 4x4 block.
@@ -288,7 +292,8 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "        if (any(fromFirst < rim) || any(fromFirst > 1.0 - rim)) firstWeight *= 0.001;\n"
     "        if (any(fromSecond < rim) || any(fromSecond > 1.0 - rim)) secondWeight *= 0.001;\n"
     "    }\n"
-    "    return (firstWeight * first.sample(smooth, fromFirst) + secondWeight * second.sample(smooth, fromSecond)) / (firstWeight + secondWeight);\n"
+    // Bilinear taps at these in-between positions cost the middle a tenth of a real frame's fine detail.
+    "    return (firstWeight * cubic(first, fromFirst) + secondWeight * cubic(second, fromSecond)) / (firstWeight + secondWeight);\n"
     "}\n";
 
 @interface Smoother : NSObject
