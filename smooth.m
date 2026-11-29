@@ -98,6 +98,12 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "    float y = luma.sample(smooth, in.uv).r;\n"
     "    return convert(y, tint(luma, chroma, in.uv, y), in.position.xy, values);\n"
     "}\n"
+    // The decoded frame with nothing done to it, for the comparison view.
+    "fragment float4 ycbcrPlain(Out in [[stage_in]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]],\n"
+    "                           constant float4 &values [[buffer(0)]]) {\n"
+    "    float2 c = chroma.sample(smooth, in.uv + float2(0.25 / chroma.get_width(), 0.0)).rg - 0.5;\n"
+    "    return convert(luma.sample(smooth, in.uv).r, c, in.position.xy, values);\n"
+    "}\n"
     // Contrast-adaptive sharpening (after AMD CAS): flat and already-contrasty pixels get less, so edges do not ring.
     "fragment float4 sharpen(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float4 &values [[buffer(0)]]) {\n"
     "    uint2 p = uint2(in.position.xy), last = uint2(image.get_width() - 1, image.get_height() - 1);\n"
@@ -309,12 +315,13 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     id<MTLCommandQueue> _commands;
     id<MTLLibrary> _library;
     CVMetalTextureCacheRef _textures, _presentTextures;
-    id<MTLRenderPipelineState> _presentPipeline, _sharpenPipeline, _enlargePipeline;
+    id<MTLRenderPipelineState> _presentPipeline, _plainPipeline, _sharpenPipeline, _enlargePipeline;
     CAMetalLayer *_layer;
     NSObject *_presentLock;
     id<MTLFXSpatialScaler> _upscaler;
     id<MTLTexture> _converted, _upscaled, _sharpened;
-    BOOL _upscale, _deband;
+    BOOL _upscale, _deband, _compare;
+    CVPixelBufferRef _compareReal;
     float _sharpen, _grain, _grainSeed;
     size_t _viewPixelWidth, _viewPixelHeight;
     double _presentSum;
@@ -367,6 +374,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     // At 1 the grain spans 25 of 255 levels peak to peak in the midtones.
     _grain = (getenv("SMOOTH_GRAIN") ? fminf(fmaxf(atof(getenv("SMOOTH_GRAIN")), 0), 1) : 0.3f) * 0.1f;
     _deband = !getenv("SMOOTH_DEBAND") || atoi(getenv("SMOOTH_DEBAND")) != 0;
+    _compare = getenv("SMOOTH_COMPARE") && atoi(getenv("SMOOTH_COMPARE")) != 0;
     if (getenv("SMOOTH_DUMP")) {
         _dumpDirectory = @(getenv("SMOOTH_DUMP"));
         _dumpQueue = dispatch_queue_create("smooth.dump", DISPATCH_QUEUE_SERIAL);
@@ -843,13 +851,14 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     NSSize size = _child.contentView.bounds.size;
     @synchronized (_presentLock) {
         _viewPixelWidth = (size_t)lround(size.width * scale);
-        _viewPixelHeight = (size_t)lround(size.height * scale);
+        _viewPixelHeight = (size_t)lround(size.height * scale) / (_compare ? 2 : 1);
     }
 }
 
 - (void)startOutputIn:(NSView *)view {
     _presentPipeline = [self pipeline:_deband ? @"ycbcr" : @"ycbcrBanded" format:MTLPixelFormatBGRA8Unorm];
     if (!_presentPipeline) return;
+    if (_compare && !(_plainPipeline = [self pipeline:@"ycbcrPlain" format:MTLPixelFormatBGRA8Unorm])) _compare = NO;
     _sharpenPipeline = [self pipeline:@"sharpen" format:MTLPixelFormatBGRA8Unorm];
     _enlargePipeline = [self pipeline:@"enlarge" format:MTLPixelFormatBGRA8Unorm];
     if (!_sharpenPipeline || !_enlargePipeline) _upscale = NO;
@@ -936,8 +945,8 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     return duplicate;
 }
 
-- (void)show:(CVPixelBufferRef)buffer target:(double)target {
-    NSArray *item = @[(__bridge id)buffer, @(target)];
+- (void)show:(CVPixelBufferRef)buffer target:(double)target middle:(BOOL)middle {
+    NSArray *item = @[(__bridge id)buffer, @(target), @(middle)];
     @synchronized (_pending) {
         if (target > _slotVsync + _period / 2) {
             NSUInteger index = _pending.count;
@@ -948,7 +957,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         }
         BOOL inTime = !_slotFilled && target > _slotVsync - _period / 2 && _slotVsync - HostNow() > kCommitLead - 0.001;
         if (!inTime) {
-            if (_pending.count == 0) [_pending addObject:@[(__bridge id)buffer, @(_slotVsync + _period)]];
+            if (_pending.count == 0) [_pending addObject:@[(__bridge id)buffer, @(_slotVsync + _period), @(middle)]];
             else _missed++;
             return;
         }
@@ -1024,12 +1033,19 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
 
 - (void)draw:(id<MTLRenderPipelineState>)pipeline into:(id<MTLTexture>)target from:(NSArray<id<MTLTexture>> *)sources
       values:(simd_float4)values commands:(id<MTLCommandBuffer>)commands {
+    [self draw:pipeline into:target half:0 from:sources values:values commands:commands];
+}
+
+// `half` 1 draws into the top half of the target and 2 into the bottom half, keeping the top.
+- (void)draw:(id<MTLRenderPipelineState>)pipeline into:(id<MTLTexture>)target half:(int)half from:(NSArray<id<MTLTexture>> *)sources
+      values:(simd_float4)values commands:(id<MTLCommandBuffer>)commands {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].loadAction = half == 2 ? MTLLoadActionLoad : MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     [encoder setRenderPipelineState:pipeline];
+    if (half) [encoder setViewport:(MTLViewport){0, half == 2 ? target.height / 2.0 : 0, target.width, target.height / 2.0, 0, 1}];
     for (NSUInteger index = 0; index < sources.count; index++) [encoder setFragmentTexture:sources[index] atIndex:index];
     [encoder setFragmentBytes:&values length:sizeof(values) atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1047,16 +1063,28 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         if (!CVPixelBufferIsPlanar(buffer)) return;
         CGSize output = CGSizeMake(width, height);
         BOOL upscale = [self prepareUpscaleWidth:width height:height output:&output];
-        if (!CGSizeEqualToSize(_layer.drawableSize, output)) _layer.drawableSize = output;
+        CGSize whole = CGSizeMake(output.width, output.height * (_compare ? 2 : 1));
+        if (!CGSizeEqualToSize(_layer.drawableSize, whole)) _layer.drawableSize = whole;
         CVMetalTextureRef luma = NULL, chroma = NULL;
         CVMetalTextureCacheCreateTextureFromImage(NULL, _presentTextures, buffer, NULL, MTLPixelFormatR8Unorm, width, height, 0, &luma);
         CVMetalTextureCacheCreateTextureFromImage(NULL, _presentTextures, buffer, NULL, MTLPixelFormatRG8Unorm, width / 2, height / 2, 1, &chroma);
-        id<CAMetalDrawable> drawable = (luma && chroma) ? [_layer nextDrawable] : nil;
+        // The comparison view's lower picture is the last real frame, held through the generated one as a 30 fps player would.
+        CVMetalTextureRef plainLuma = NULL, plainChroma = NULL;
+        if (_compare) {
+            if (![item[2] boolValue] || !_compareReal) { CVPixelBufferRelease(_compareReal); _compareReal = CVPixelBufferRetain(buffer); }
+            size_t plainWidth = CVPixelBufferGetWidth(_compareReal), plainHeight = CVPixelBufferGetHeight(_compareReal);
+            CVMetalTextureCacheCreateTextureFromImage(NULL, _presentTextures, _compareReal, NULL, MTLPixelFormatR8Unorm, plainWidth, plainHeight, 0, &plainLuma);
+            CVMetalTextureCacheCreateTextureFromImage(NULL, _presentTextures, _compareReal, NULL, MTLPixelFormatRG8Unorm, plainWidth / 2, plainHeight / 2, 1, &plainChroma);
+        }
+        id<CAMetalDrawable> drawable = (luma && chroma && (!_compare || (plainLuma && plainChroma))) ? [_layer nextDrawable] : nil;
         if (!drawable) {
             if (luma) CFRelease(luma);
             if (chroma) CFRelease(chroma);
+            if (plainLuma) CFRelease(plainLuma);
+            if (plainChroma) CFRelease(plainChroma);
             return;
         }
+        int half = _compare ? 1 : 0;
         double target = [item[1] doubleValue];
         [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
             double presented = shown.presentedTime;
@@ -1088,20 +1116,27 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
             [_upscaler encodeToCommandBuffer:commands];
             if (_sharpened) {
                 [self draw:_sharpenPipeline into:_sharpened from:@[_upscaled] value:_sharpen commands:commands];
-                [self draw:_enlargePipeline into:drawable.texture from:@[_sharpened] values:last commands:commands];
+                [self draw:_enlargePipeline into:drawable.texture half:half from:@[_sharpened] values:last commands:commands];
             } else {
                 last.x = _sharpen;
-                [self draw:_sharpenPipeline into:drawable.texture from:@[_upscaled] values:last commands:commands];
+                [self draw:_sharpenPipeline into:drawable.texture half:half from:@[_upscaled] values:last commands:commands];
             }
         } else {
             last.x = fullRange;
-            [self draw:_presentPipeline into:drawable.texture from:planes values:last commands:commands];
+            [self draw:_presentPipeline into:drawable.texture half:half from:planes values:last commands:commands];
+        }
+        if (_compare) {
+            float plainRange = CVPixelBufferGetPixelFormatType(_compareReal) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 1 : 0;
+            [self draw:_plainPipeline into:drawable.texture half:2 from:@[CVMetalTextureGetTexture(plainLuma), CVMetalTextureGetTexture(plainChroma)]
+                values:simd_make_float4(plainRange, 0, 0, 0) commands:commands];
         }
         [commands presentDrawable:drawable];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             (void)item;
             CFRelease(luma);
             CFRelease(chroma);
+            if (plainLuma) CFRelease(plainLuma);
+            if (plainChroma) CFRelease(plainChroma);
             double took = done.GPUEndTime - done.GPUStartTime;
             @synchronized (self->_pending) { self->_presentSum += took; self->_presentCount++; }
         }];
@@ -1118,7 +1153,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
 - (void)showRest {
     if (!_restFrame) return;
     double target = MAX(_lastTarget + _period, [self refreshAtOrAfter:HostNow() + kCommitLead]);
-    [self show:_restNative target:target];
+    [self show:_restNative target:target middle:NO];
     _lastTarget = target;
     [self rememberInput:_restFrame native:_restNative flowInput:NULL at:_restTime];
     CVPixelBufferRelease(_restFrame);
@@ -1208,12 +1243,12 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         }
         if (_lastTarget > 0 && gap < 0.100 && first > afterPrevious + period / 2) _holds += (int)llround((first - afterPrevious) / step);
         if (middleOut) {
-            [self show:middleOut target:first];
+            [self show:middleOut target:first middle:YES];
             CVPixelBufferRelease(middleOut);
             first += step;
         }
         first = MAX(first, [self refreshAtOrAfter:HostNow() + kCommitLead]);
-        [self show:native target:first];
+        [self show:native target:first middle:NO];
         _lastTarget = first;
         _delaySum += first - received;
         _delayCount++;
