@@ -244,21 +244,16 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "    if (doubt <= 0.0) return sharp;\n"
     "    return mix(sharp, native(rough.sample(smooth, in.uv), range), doubt);\n"
     "}\n"
-    "fragment float4 warp(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
-    "                     texture2d<float> chosen [[texture(2)]], texture2d<float> forward [[texture(3)]],\n"
-    "                     texture2d<float> backward [[texture(4)]], texture2d<float> firstLuma [[texture(5)]],\n"
-    "                     texture2d<float> secondLuma [[texture(6)]], constant float &pixelsPerCell [[buffer(0)]]) {\n"
-    "    float2 cell = 1.0 / float2(forward.get_width(), forward.get_height());\n"
+    "static float2 pick(texture2d<float> chosen, texture2d<float> firstLuma, texture2d<float> secondLuma, float2 uv, float2 toPixels) {\n"
     // Blends the motion between the four chosen points around this pixel only where they agree within 2 pixels. Where
     // they do not, the nearest point's motion left 4-pixel steps along outlines, so the pixel takes whichever of the
     // four matches the two real frames best around it, at full size.
     "    float2 size = float2(chosen.get_width(), chosen.get_height());\n"
-    "    float2 place = in.uv * size - 0.5, corner = floor(place), part = place - corner;\n"
+    "    float2 place = uv * size - 0.5, corner = floor(place), part = place - corner;\n"
     "    float2 limit = size - 1.0;\n"
     "    float2 m00 = chosen.read(uint2(clamp(corner, float2(0.0), limit))).rg, m10 = chosen.read(uint2(clamp(corner + float2(1, 0), float2(0.0), limit))).rg;\n"
     "    float2 m01 = chosen.read(uint2(clamp(corner + float2(0, 1), float2(0.0), limit))).rg, m11 = chosen.read(uint2(clamp(corner + float2(1, 1), float2(0.0), limit))).rg;\n"
     "    float2 motion = part.y < 0.5 ? (part.x < 0.5 ? m00 : m10) : (part.x < 0.5 ? m01 : m11);\n"
-    "    float2 toPixels = pixelsPerCell / cell;\n"
     "    float spread = max(max(distance(m00 * toPixels, motion * toPixels), distance(m10 * toPixels, motion * toPixels)),\n"
     "                       max(distance(m01 * toPixels, motion * toPixels), distance(m11 * toPixels, motion * toPixels)));\n"
     "    if (spread < 2.0) {\n"
@@ -270,12 +265,20 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "        for (int i = 0; i < 4; i++) {\n"
     "            float error = all(options[i] == nearest) ? 0.0 : 9.0 / 255.0;\n"
     "            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
-    "                float2 at = in.uv + float2(x, y) * texel;\n"
+    "                float2 at = uv + float2(x, y) * texel;\n"
     "                error += abs(firstLuma.sample(smooth, at - 0.5 * options[i]).r - secondLuma.sample(smooth, at + 0.5 * options[i]).r);\n"
     "            }\n"
     "            if (error < bestError) { bestError = error; motion = options[i]; }\n"
     "        }\n"
     "    }\n"
+    "    return motion;\n"
+    "}\n"
+    "fragment float4 warp(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
+    "                     texture2d<float> chosen [[texture(2)]], texture2d<float> forward [[texture(3)]],\n"
+    "                     texture2d<float> backward [[texture(4)]], texture2d<float> firstLuma [[texture(5)]],\n"
+    "                     texture2d<float> secondLuma [[texture(6)]], constant float &pixelsPerCell [[buffer(0)]]) {\n"
+    "    float2 cell = 1.0 / float2(forward.get_width(), forward.get_height());\n"
+    "    float2 motion = pick(chosen, firstLuma, secondLuma, in.uv, pixelsPerCell / cell);\n"
     // The stream's outermost pixels are a dark rim, not scene: it stays where it is, and is not carried inward.
     "    float2 rim = 2.0 / float2(firstLuma.get_width(), firstLuma.get_height());\n"
     "    if (any(in.uv < rim) || any(in.uv > 1.0 - rim)) motion = float2(0.0);\n"
@@ -289,6 +292,19 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "        if (any(fromSecond < rim) || any(fromSecond > 1.0 - rim)) secondWeight *= 0.001;\n"
     "    }\n"
     "    return (firstWeight * first.sample(smooth, fromFirst) + secondWeight * second.sample(smooth, fromSecond)) / (firstWeight + secondWeight);\n"
+    "}\n"
+    // The frame half a step after the second one, with no later frame to go by: the second frame's pixels carried on
+    // along the pair's motion. The motion kept at a point is the one through the pair's middle, a whole motion back.
+    "fragment float4 ahead(Out in [[stage_in]], texture2d<float> first [[texture(0)]], texture2d<float> second [[texture(1)]],\n"
+    "                      texture2d<float> chosen [[texture(2)]], texture2d<float> forward [[texture(3)]],\n"
+    "                      texture2d<float> backward [[texture(4)]], texture2d<float> firstLuma [[texture(5)]],\n"
+    "                      texture2d<float> secondLuma [[texture(6)]], constant float &pixelsPerCell [[buffer(0)]]) {\n"
+    "    float2 toPixels = pixelsPerCell * float2(forward.get_width(), forward.get_height());\n"
+    "    float2 rim = 2.0 / float2(firstLuma.get_width(), firstLuma.get_height());\n"
+    "    if (any(in.uv < rim) || any(in.uv > 1.0 - rim)) return second.sample(smooth, in.uv);\n"
+    "    float2 motion = pick(chosen, firstLuma, secondLuma, in.uv, toPixels);\n"
+    "    motion = pick(chosen, firstLuma, secondLuma, in.uv - motion, toPixels);\n"
+    "    return second.sample(smooth, clamp(in.uv - 0.5 * motion, rim, 1.0 - rim));\n"
     "}\n";
 
 @interface Smoother : NSObject
@@ -312,6 +328,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     CVPixelBufferPoolRef _flowInputPool, _flowFieldPool, _warpPool;
     CVPixelBufferRef _previousFlowInput, _currentFlowInput;
     id<MTLRenderPipelineState> _shrinkPipeline, _choosePipeline, _settlePipeline, _warpLumaPipeline, _warpChromaPipeline;
+    id<MTLRenderPipelineState> _aheadLumaPipeline, _aheadChromaPipeline;
     id<MTLRenderPipelineState> _finishLumaPipeline, _finishChromaPipeline, _differPipeline;
     id<MTLTexture> _quarterFirst, _quarterSecond, _chosen, _settled, _crispLuma, _crispChroma, _quarterCrisp, _quarterRough, _apart;
     CVPixelBufferPoolRef _smallPool;
@@ -325,7 +342,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     NSObject *_presentLock;
     id<MTLFXSpatialScaler> _upscaler;
     id<MTLTexture> _converted, _upscaled, _sharpened;
-    BOOL _upscale, _deband, _compare;
+    BOOL _upscale, _deband, _compare, _predict;
     CVPixelBufferRef _compareReal;
     NSArray<NSString *> *_compareNames;
     NSArray<CATextLayer *> *_compareLabels;
@@ -345,6 +362,8 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     double _slotVsync, _period;
     // How long before a refresh a frame has to be committed to make it: its GPU work, measured, plus a margin.
     double _lead;
+    // The slowest recent generated frame, from arrival to ready, coming down slowly.
+    double _makeTime;
     BOOL _slotFilled;
 
     CVPixelBufferRef _previousFrame, _previousNative;
@@ -377,6 +396,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     _period = 1.0 / 60.0;
     _sourceInterval = 1.0 / 30.0;
     _lead = 0.013;
+    _makeTime = 0.018;
     _debug = getenv("SMOOTH_DEBUG") != NULL;
     _debugDiff = getenv("SMOOTH_DIFF") != NULL;
     _upscale = !getenv("SMOOTH_UPSCALE") || atoi(getenv("SMOOTH_UPSCALE")) != 0;
@@ -384,6 +404,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     // At 1 the grain spans 25 of 255 levels peak to peak in the midtones.
     _grain = (getenv("SMOOTH_GRAIN") ? fminf(fmaxf(atof(getenv("SMOOTH_GRAIN")), 0), 1) : 0.3f) * 0.1f;
     _deband = !getenv("SMOOTH_DEBAND") || atoi(getenv("SMOOTH_DEBAND")) != 0;
+    _predict = getenv("SMOOTH_PREDICT") && atoi(getenv("SMOOTH_PREDICT")) != 0;
     // SMOOTH_COMPARE=1, or "top label|bottom label" to choose the captions.
     NSArray<NSString *> *names = getenv("SMOOTH_COMPARE") ? [@(getenv("SMOOTH_COMPARE")) componentsSeparatedByString:@"|"] : nil;
     _compare = names.count == 2 || [names.firstObject intValue] != 0;
@@ -460,8 +481,10 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     _warpChromaPipeline = [self pipeline:@"warp" format:MTLPixelFormatRG8Unorm];
     _finishLumaPipeline = [self pipeline:@"finish" format:MTLPixelFormatR8Unorm];
     _finishChromaPipeline = [self pipeline:@"finish" format:MTLPixelFormatRG8Unorm];
+    _aheadLumaPipeline = [self pipeline:@"ahead" format:MTLPixelFormatR8Unorm];
+    _aheadChromaPipeline = [self pipeline:@"ahead" format:MTLPixelFormatRG8Unorm];
     if (!_shrinkPipeline || !_choosePipeline || !_settlePipeline || !_differPipeline || !_warpLumaPipeline || !_warpChromaPipeline
-        || !_finishLumaPipeline || !_finishChromaPipeline) {
+        || !_finishLumaPipeline || !_finishChromaPipeline || !_aheadLumaPipeline || !_aheadChromaPipeline) {
         [flow endSession];
         return;
     }
@@ -548,7 +571,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
 // Moves the pair's pixels half way along the chosen motions into a new buffer, taking `rough` (the network's frame, or
 // NULL) where that breaks.
 - (CVPixelBufferRef)warpFrom:(CVPixelBufferRef)previous to:(CVPixelBufferRef)current forward:(CVPixelBufferRef)forward
-                    backward:(CVPixelBufferRef)backward rough:(CVPixelBufferRef)rough {
+                    backward:(CVPixelBufferRef)backward rough:(CVPixelBufferRef)rough ahead:(BOOL)ahead {
     size_t width = CVPixelBufferGetWidth(current), height = CVPixelBufferGetHeight(current);
     CVPixelBufferRef destination = [self warpBufferLike:current];
     NSMutableArray *keep = [NSMutableArray array];
@@ -576,6 +599,11 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
             [self draw:_shrinkPipeline into:_quarterSecond from:@[second] value:0 commands:commands];
             [self draw:_choosePipeline into:_chosen from:@[_quarterFirst, _quarterSecond, forwardTexture, backwardTexture] value:pixelsPerCell commands:commands];
             [self draw:_settlePipeline into:_settled from:@[_chosen] value:0 commands:commands];
+        }
+        if (ahead) {
+            [self draw:(plane ? _aheadChromaPipeline : _aheadLumaPipeline) into:target
+                  from:@[first, second, _settled, forwardTexture, backwardTexture, firstLuma, secondLuma] value:pixelsPerCell commands:commands];
+            continue;
         }
         [self draw:(plane ? _warpChromaPipeline : _warpLumaPipeline) into:crisp
               from:@[first, second, _settled, forwardTexture, backwardTexture, firstLuma, secondLuma] value:pixelsPerCell commands:commands];
@@ -614,7 +642,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
                      smallPrevious:(CVPixelBufferRef)smallPrevious smallCurrent:(CVPixelBufferRef)smallCurrent rough:(CVPixelBufferRef *)roughOut {
     __block CVPixelBufferRef rough = NULL;
     dispatch_group_t network = dispatch_group_create();
-    if (smallPrevious && smallCurrent) dispatch_group_async(network, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+    if (smallPrevious && smallCurrent && !_predict) dispatch_group_async(network, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         rough = [self interpolateFrom:smallPrevious at:previousTime to:smallCurrent at:currentTime];
     });
     CVPixelBufferRef middle = NULL;
@@ -627,7 +655,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
         BOOL measured = [self measureFlowFrom:(smallPrevious ?: previous) at:previousTime to:(smallCurrent ?: current) at:currentTime
                                       forward:forward backward:backward];
         dispatch_group_wait(network, DISPATCH_TIME_FOREVER);
-        if (measured) middle = [self warpFrom:previous to:current forward:forward backward:backward rough:rough];
+        if (measured) middle = [self warpFrom:previous to:current forward:forward backward:backward rough:rough ahead:_predict];
         CVPixelBufferRelease(forward);
         CVPixelBufferRelease(backward);
     }
@@ -723,6 +751,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     }
     if (_debug) fprintf(stderr, "smooth: interpolating at %s, %.1f ms a call\n", _fullPool ? "1920x1080" : "1280x720", call * 1000);
     if (_debug && _flow) fprintf(stderr, "smooth: middle frames from optical flow, %.1f ms a call\n", flowCall * 1000);
+    if (_debug && _flow && _predict) fprintf(stderr, "smooth: predicting the frame after each real one instead of the one before it\n");
     _failed = 0;
     _scaleSum = 0;
     _scaled = 0;
@@ -1258,6 +1287,37 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     return middle;
 }
 
+// SMOOTH_PREDICT: the real frame goes out at once and the generated one follows it, predicted from the last two.
+- (void)predictFrom:(CVPixelBufferRef)native input:(CVPixelBufferRef)input received:(double)received paired:(BOOL)paired
+               step:(double)step gap:(double)gap {
+    double period;
+    @synchronized (_pending) { period = _period; }
+    double afterPrevious = _lastTarget + step;
+    double earliest = [self earliestRefresh], lead;
+    @synchronized (_pending) { lead = _lead; }
+    // The real frame waits a refresh if the predicted one could not be ready for the refresh after it.
+    if (paired) earliest = MAX(earliest, [self refreshAtOrAfter:received + _makeTime + lead] - step);
+    if (afterPrevious > earliest + 2 * step + period / 2) afterPrevious = earliest;
+    double target = MAX(afterPrevious, earliest);
+    if (_lastTarget > 0 && gap < 0.100 && target > afterPrevious + period / 2) _holds += (int)llround((target - afterPrevious) / step);
+    [self show:native target:target middle:NO];
+    _delaySum += target - received;
+    _delayCount++;
+    CVPixelBufferRef ahead = paired ? [self middleTo:native input:input received:received] : NULL;
+    double took = HostNow() - received;
+    if (ahead) _makeTime = MIN(0.030, took > _makeTime ? took : _makeTime + 0.02 * (took - _makeTime));
+    if (ahead && [self earliestRefresh] < target + step + period / 2) {
+        target += step;
+        [self show:ahead target:target middle:YES];
+    } else if (ahead) {
+        _skipped++;
+    }
+    CVPixelBufferRelease(ahead);
+    _lastTarget = target;
+    [self rememberInput:input native:native flowInput:_currentFlowInput at:received];
+    _currentFlowInput = NULL;
+}
+
 - (void)handle:(CVPixelBufferRef)native small:(CVPixelBufferRef)small input:(CVPixelBufferRef)input received:(double)received {
     if (_statsStart == 0) _statsStart = received;
     _received++;
@@ -1283,8 +1343,14 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         @synchronized (_pending) { period = _period; }
         double step = MAX(1.0, round(_sourceInterval / 2 / period)) * period;
 
+        BOOL paired = _previousFrame && gap > 1.5 * step && gap < 0.100 && !_sceneCut;
+        if (_predict && _flow) {
+            [self predictFrom:native input:input received:received paired:paired step:step gap:gap];
+            if (received - _statsStart >= 2.0) [self report:received];
+            return;
+        }
         CVPixelBufferRef middleOut = NULL;
-        if (_previousFrame && gap > 1.5 * step && gap < 0.100 && !_sceneCut) middleOut = [self middleTo:native input:input received:received];
+        if (paired) middleOut = [self middleTo:native input:input received:received];
 
         double afterPrevious = _lastTarget + step;
         double earliest = [self earliestRefresh];
