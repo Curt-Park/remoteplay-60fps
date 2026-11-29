@@ -56,12 +56,29 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     "    float level = dot(color, float3(0.2126, 0.7152, 0.0722));\n"
     "    return saturate(color + noise * values.y * (0.3 + 2.8 * level * (1.0 - level)));\n"
     "}\n"
+    // The stream's dark gradients come as bands one level apart. Where four points 12 pixels away all sit within 1.6
+    // levels of this one it is such a gradient, not texture: take their mean, with noise so 8 bits can hold it.
+    "static float flatten(texture2d<float> luma, float2 uv, float center, float2 position, float seed) {\n"
+    "    float turn = hash(position, seed) * 1.5708;\n"
+    "    float2 along = float2(cos(turn), sin(turn)) * 12.0, across = float2(-along.y, along.x);\n"
+    "    float2 texel = 1.0 / float2(luma.get_width(), luma.get_height());\n"
+    "    float4 taps = float4(luma.sample(exact, uv + along * texel).r, luma.sample(exact, uv - along * texel).r,\n"
+    "                         luma.sample(exact, uv + across * texel).r, luma.sample(exact, uv - across * texel).r);\n"
+    "    if (any(abs(taps - center) > 1.6 / 255.0)) return center;\n"
+    "    return (center + taps.x + taps.y + taps.z + taps.w) * 0.2 + (hash(position + 17.0, seed) - 0.5) / 255.0;\n"
+    "}\n"
+    "static float4 convert(float y, float2 c, float2 position, float4 values) {\n"
+    "    if (values.x < 0.5) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n"
+    "    return float4(grain(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x), position, values), 1.0);\n"
+    "}\n"
     "fragment float4 ycbcr(Out in [[stage_in]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]],\n"
     "                      constant float4 &values [[buffer(0)]]) {\n"
-    "    float y = luma.sample(smooth, in.uv).r;\n"
-    "    float2 c = chroma.sample(smooth, in.uv).rg - 0.5;\n"
-    "    if (values.x < 0.5) { y = (y - 16.0 / 255.0) * (255.0 / 219.0); c *= 255.0 / 224.0; }\n"
-    "    return float4(grain(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x), in.position.xy, values), 1.0);\n"
+    "    float y = flatten(luma, in.uv, luma.sample(smooth, in.uv).r, in.position.xy, values.z);\n"
+    "    return convert(y, chroma.sample(smooth, in.uv).rg - 0.5, in.position.xy, values);\n"
+    "}\n"
+    "fragment float4 ycbcrBanded(Out in [[stage_in]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]],\n"
+    "                            constant float4 &values [[buffer(0)]]) {\n"
+    "    return convert(luma.sample(smooth, in.uv).r, chroma.sample(smooth, in.uv).rg - 0.5, in.position.xy, values);\n"
     "}\n"
     // Contrast-adaptive sharpening (after AMD CAS): flat and already-contrasty pixels get less, so edges do not ring.
     "fragment float4 sharpen(Out in [[stage_in]], texture2d<float> image [[texture(0)]], constant float4 &values [[buffer(0)]]) {\n"
@@ -279,7 +296,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     NSObject *_presentLock;
     id<MTLFXSpatialScaler> _upscaler;
     id<MTLTexture> _converted, _upscaled, _sharpened;
-    BOOL _upscale;
+    BOOL _upscale, _deband;
     float _sharpen, _grain, _grainSeed;
     size_t _viewPixelWidth, _viewPixelHeight;
     double _presentSum;
@@ -331,6 +348,7 @@ static NSString *const kShaders = @"#include <metal_stdlib>\nusing namespace met
     _sharpen = getenv("SMOOTH_SHARPEN") ? fminf(fmaxf(atof(getenv("SMOOTH_SHARPEN")), 0), 1) : 0.7f;
     // At 1 the grain spans 25 of 255 levels peak to peak in the midtones.
     _grain = (getenv("SMOOTH_GRAIN") ? fminf(fmaxf(atof(getenv("SMOOTH_GRAIN")), 0), 1) : 0.3f) * 0.1f;
+    _deband = !getenv("SMOOTH_DEBAND") || atoi(getenv("SMOOTH_DEBAND")) != 0;
     if (getenv("SMOOTH_DUMP")) {
         _dumpDirectory = @(getenv("SMOOTH_DUMP"));
         _dumpQueue = dispatch_queue_create("smooth.dump", DISPATCH_QUEUE_SERIAL);
@@ -812,7 +830,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
 }
 
 - (void)startOutputIn:(NSView *)view {
-    _presentPipeline = [self pipeline:@"ycbcr" format:MTLPixelFormatBGRA8Unorm];
+    _presentPipeline = [self pipeline:_deband ? @"ycbcr" : @"ycbcrBanded" format:MTLPixelFormatBGRA8Unorm];
     if (!_presentPipeline) return;
     _sharpenPipeline = [self pipeline:@"sharpen" format:MTLPixelFormatBGRA8Unorm];
     _enlargePipeline = [self pipeline:@"enlarge" format:MTLPixelFormatBGRA8Unorm];
@@ -976,8 +994,8 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
     _upscaled = [_device newTextureWithDescriptor:texture];
     texture.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     _sharpened = stretch ? [_device newTextureWithDescriptor:texture] : nil;
-    if (_debug) fprintf(stderr, "smooth: MetalFX scaling %zux%zu to %zux%zu, shown at %zux%zu, sharpen %.2f, grain %.2f\n", width, height,
-                        scaledWidth, scaledHeight, fitWidth, fitHeight, _sharpen, _grain * 10);
+    if (_debug) fprintf(stderr, "smooth: MetalFX scaling %zux%zu to %zux%zu, shown at %zux%zu, sharpen %.2f, grain %.2f, deband %s\n", width, height,
+                        scaledWidth, scaledHeight, fitWidth, fitHeight, _sharpen, _grain * 10, _deband ? "on" : "off");
     return YES;
 }
 
@@ -1044,7 +1062,7 @@ static void WriteNV12(CVPixelBufferRef buffer, NSString *path) {
         _grainSeed = fmodf(_grainSeed + 0.6180340f, 64.0f);
         simd_float4 last = simd_make_float4(0, _grain, _grainSeed, (float)width / (float)output.width);
         if (upscale) {
-            [self draw:_presentPipeline into:_converted from:planes value:fullRange commands:commands];
+            [self draw:_presentPipeline into:_converted from:planes values:simd_make_float4(fullRange, 0, _grainSeed, 0) commands:commands];
             _upscaler.colorTexture = _converted;
             _upscaler.outputTexture = _upscaled;
             _upscaler.inputContentWidth = width;

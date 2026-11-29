@@ -60,7 +60,8 @@ git submodule update --init --recursive
    one for a refresh to fit between them (menus, near-still pictures).
 5. **Schedule** the middle frame and the untouched real frame on consecutive display refreshes.
 6. **Present** through a Metal layer in a child window over chiaki-ng, synced to the display refresh.
-   Every frame is upscaled with MetalFX (at most 2x), sharpened, stretched the rest of the way to the
+   Dark gradients, which the stream delivers as bands one level apart, are smoothed first. Every frame is
+   then upscaled with MetalFX (at most 2x), sharpened, stretched the rest of the way to the
    window's pixels with a bicubic filter, and given
    light film grain, which makes the difference in fine detail between real and generated frames
    harder to see. If frames start reaching the screen a refresh late, one present is left out to get
@@ -79,6 +80,7 @@ downloaded app.
 | `SMOOTH_UPSCALE=0` | Let Core Animation stretch the frame instead of MetalFX upscaling and sharpening |
 | `SMOOTH_SHARPEN=<0–1>` | Sharpening strength. Default 0.7; 0 turns it off |
 | `SMOOTH_GRAIN=<0–1>` | Film grain strength. Default 0.3; 0 turns it off |
+| `SMOOTH_DEBAND=0` | Leave the bands in dark gradients as the stream sent them |
 | `SMOOTH_DEBUG=1` | Print the settings in effect at start-up, then frame rates, timings, delay and on-screen lateness every two seconds |
 | `SMOOTH_DIFF=1` | Print how each decoded frame was classified (new, repeat or cut) |
 | `SMOOTH_DUMP=<dir>` | Save up to 15 raw NV12 triples (previous real frame, middle, next real frame) during fast motion, for offline comparison |
