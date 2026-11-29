@@ -2,6 +2,10 @@
 
 Play 30 fps PS5 games at 60 fps on a Mac, over Remote Play.
 
+[![remoteplay-60fps (top) next to the original Remote Play stream (bottom), on an M1 Mac mini](https://img.youtube.com/vi/S7MKjmgGVWs/maxresdefault.jpg)](https://youtu.be/S7MKjmgGVWs)
+
+*Click to watch: this project on top, the original 30 fps stream below, on the same M1 Mac mini.*
+
 Many PS5 games run at 30 fps, and some (GTA 6) have no 60 fps mode. The usual way to add generated
 frames is a capture card and a PC with a graphics card. This project is for Mac users who have neither:
 a Mac and a PS5 on the same network are enough. It is built into
